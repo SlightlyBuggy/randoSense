@@ -5,7 +5,7 @@ A bicycle vibration sensor project with two parts:
 - `garmin/BikeSensor/` is the Connect IQ Data Field for Edge bike computers. It will connect to the sensor over BLE and record measurements in the ride FIT file as developer fields.
 - `firmware/` is for the sensor firmware, initially targeting an nRF52840 BLE peripheral.
 
-The Garmin field currently records a test value (current speed × 2) to verify FIT developer-field recording. The nRF52840 firmware currently sends synthetic vibration readings over BLE; reading the onboard IMU and connecting the Edge app to the custom service are the next steps.
+The Garmin field scans for the XIAO's custom BLE service, subscribes to vibration notifications, and records the reported RMS acceleration in mg as a FIT developer field. The nRF52840 firmware currently sends synthetic vibration readings; sensor sampling and end-to-end hardware testing remain.
 
 ## Repository layout
 
@@ -25,7 +25,7 @@ randoSense/
 - [ ] **Generate a developer key.** Run **Monkey C: Generate a Developer Key** and back it up somewhere safe. Keep it out of Git; the local key at `garmin/tools/developer_key` is ignored.
 - [ ] **Create the project.** Run **Monkey C: New Project** → *Data Field*, targeting `garmin/BikeSensor`, and select your Edge model in the manifest.
 - [ ] **Run it in the simulator.** Launch it to see the field on a simulated Edge. The simulator can play back a FIT file from a real ride.
-- [x] **Add a recorded field.** The app has the `FitContributor` permission and writes the `randoSense_speed_x2` record field (current speed × 2, in m/s). FIT record fields are saved about once per second or at Smart Recording intervals, so this is a recording smoke test—not a way to capture raw vibration samples.
+- [x] **Add a recorded field.** The app reads the XIAO notification payload (little-endian `uint16` sequence plus `uint16` vibration RMS in mg) and writes the `randoSense_vibration_rms_mg` FIT record field. End-to-end testing with the physical sensor is still pending. FIT record fields are saved about once per second or at Smart Recording intervals, not at the sensor's 10 Hz notification rate.
 - [ ] **Sideload it to the Edge.** Run **Monkey C: Build for Device** to get a `.prg`, plug in the Edge, and copy it into `GARMIN/APPS`. On macOS, use [OpenMTP](https://openmtp.ganeshrvel.com/) to copy the file to the Edge.
 - [ ] **Add it to a data screen.** On the Edge: ride profile → Data Screens → pick a field slot → choose the field from the Connect IQ list.
 - [ ] **Record and verify.** Record a short activity and sync it. Download the original FIT file from Garmin Connect, then run:
@@ -34,11 +34,11 @@ randoSense/
   python3 -m venv .venv
   source .venv/bin/activate
   pip install -r garmin/tools/requirements.txt
-  python garmin/tools/verify_fit.py ~/Downloads/<activity>.fit --field randoSense_speed_x2
+  python garmin/tools/verify_fit.py ~/Downloads/<activity>.fit --field randoSense_vibration_rms_mg
   ```
 
   An online FIT viewer also works.
 
 ## Sensor firmware
 
-The `firmware/` directory contains a Zephyr BLE peripheral for the Seeed XIAO nRF52840 Sense. Its first milestone advertises a custom vibration service and sends synthetic 10 Hz RMS readings; IMU sampling and Garmin-side BLE integration remain next steps. See [firmware/README.md](firmware/README.md) for the GATT protocol and build instructions.
+The `firmware/` directory contains a Zephyr BLE peripheral for the Seeed XIAO nRF52840 Sense. Its first milestone advertises a custom vibration service and sends synthetic 10 Hz RMS readings; IMU sampling and end-to-end hardware testing remain. See [firmware/README.md](firmware/README.md) for the GATT protocol and build instructions.
