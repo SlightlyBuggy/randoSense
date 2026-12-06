@@ -17,10 +17,14 @@ The Garmin Connect IQ SDK's `samples/NordicThingy52` is a reference for the Edge
 
 ## Build
 
-With the nRF Connect SDK environment initialized, build from the repository root:
+This setup uses nRF Connect SDK v3.4.3. From the repository root, launch `west` from the SDK workspace (adjust `NCS_DIR` if the SDK is installed elsewhere):
 
 ```sh
-west build -b xiao_ble/nrf52840 -d firmware/build firmware
+NCS_DIR=/opt/nordic/ncs/v3.4.3
+nrfutil toolchain-manager launch --ncs-version v3.4.3 \
+  --chdir "$NCS_DIR" -- \
+  west build -b xiao_ble/nrf52840 \
+  -d "$PWD/firmware/build" "$PWD/firmware"
 ```
 
-Sensor-driver integration and flashing instructions will be added after the BLE test works on the board.
+The firmware image is written to `firmware/build/firmware/zephyr/zephyr.hex`. Sensor-driver integration and flashing instructions will be added after the BLE test works on the board.

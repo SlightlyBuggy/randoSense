@@ -41,4 +41,4 @@ randoSense/
 
 ## Sensor firmware
 
-The `firmware/` directory is for the sensor firmware, initially targeting the nRF52840. The Edge app will act as the BLE central and the sensor as the peripheral. Board, firmware framework, and BLE service/protocol are still to be selected.
+The `firmware/` directory contains a Zephyr BLE peripheral for the Seeed XIAO nRF52840 Sense. Its first milestone advertises a custom vibration service and sends synthetic 10 Hz RMS readings; IMU sampling and Garmin-side BLE integration remain next steps. See [firmware/README.md](firmware/README.md) for the GATT protocol and build instructions.

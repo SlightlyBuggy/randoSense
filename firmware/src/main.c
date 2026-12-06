@@ -27,7 +27,6 @@ static struct bt_uuid_128 rando_sense_vibration_uuid =
 	BT_UUID_INIT_128(BT_UUID_RANDO_SENSE_VIBRATION_VAL);
 
 static atomic_t notifications_enabled;
-static struct k_work_delayable notification_work;
 
 static const struct bt_data advertising_data[] = {
 	BT_DATA_BYTES(BT_DATA_FLAGS, (BT_LE_AD_GENERAL | BT_LE_AD_NO_BREDR)),
@@ -117,20 +116,21 @@ BT_CONN_CB_DEFINE(rando_sense_connection_callbacks) = {
 	.disconnected = disconnected,
 };
 
-void main(void)
+int main(void)
 {
 	int err = bt_enable(NULL);
 
 	if (err != 0) {
 		LOG_ERR("Bluetooth initialization failed (%d)", err);
-		return;
+		return err;
 	}
 
 	err = start_advertising();
 	if (err != 0) {
 		LOG_ERR("Failed to start advertising (%d)", err);
-		return;
+		return err;
 	}
 
 	LOG_INF("Advertising randoSense vibration test service");
+	return 0;
 }
