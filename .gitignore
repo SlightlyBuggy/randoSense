@@ -1,0 +1,26 @@
+# Connect IQ build output
+bin/
+*.prg
+*.prg.debug.xml
+*.iq
+gen/
+mir/
+external-mir/
+
+# Developer signing keys -- NEVER commit these. Back them up somewhere safe.
+*.der
+*.pem
+developer_key*
+
+# Ride data (may contain location history)
+*.fit
+!tools/fixtures/*.fit
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# OS / editor
+.DS_Store
+.vscode/settings.json
