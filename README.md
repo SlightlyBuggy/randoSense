@@ -1,36 +1,44 @@
 # randoSense
 
-A Garmin Connect IQ **Data Field** for Edge bike computers that will read external BLE sensor data and record it into the ride's FIT file as developer fields.
+A bicycle vibration sensor project with two parts:
 
-This first milestone is a "hello world" field: show a value on the Edge, record it to the FIT file, and confirm it shows up after syncing. Sensor data will use the same pattern later.
+- `garmin/BikeSensor/` is the Connect IQ Data Field for Edge bike computers. It will connect to the sensor over BLE and record measurements in the ride FIT file as developer fields.
+- `firmware/` is for the sensor firmware, initially targeting an nRF52840 BLE peripheral.
 
-## Repo layout
+The Garmin field currently records a test value (current speed × 2) to verify FIT developer-field recording. The nRF52840 firmware currently sends synthetic vibration readings over BLE; reading the onboard IMU and connecting the Edge app to the custom service are the next steps.
+
+## Repository layout
 
 ```
 randoSense/
-├── (Connect IQ project goes here: manifest.xml, monkey.jungle, source/, resources/)
-└── tools/
-    ├── verify_fit.py     # checks a FIT file for our developer field
-    └── requirements.txt
+├── garmin/
+│   ├── BikeSensor/       # Connect IQ project
+│   └── tools/            # FIT verification script and Python requirements
+└── firmware/             # Sensor firmware
 ```
 
-## Setup checklist
+## Garmin development
 
 - [ ] **Check your Edge.** Find your model in Garmin's [Connect IQ compatible devices](https://developer.garmin.com/connect-iq/compatible-devices/) list and confirm it supports **API level 3.1+** (needed for BLE). Update the Edge's firmware through Garmin Express or the Connect app.
-- [ ] **Install the tools.** VS Code and a Java JDK (the Monkey C compiler needs Java). Then install the [Connect IQ SDK Manager](https://developer.garmin.com/connect-iq/sdk/) and use it to download the latest SDK and the device file for your Edge model.
+- [ ] **Install the tools.** Install VS Code and a Java JDK (the Monkey C compiler needs Java). Then install the [Connect IQ SDK Manager](https://developer.garmin.com/connect-iq/sdk/) and download an SDK and the device file for your Edge model.
 - [ ] **Add the VS Code extension.** Install the *Monkey C* extension, then run **Monkey C: Verify Installation** from the command palette.
-- [ ] **Generate a developer key.** Run **Monkey C: Generate a Developer Key**. Every build is signed with this key, so back it up somewhere safe. **Keep it out of this repo** (`.gitignore` already excludes `*.der` / `*.pem`).
-- [ ] **Create the project.** Run **Monkey C: New Project** → *Data Field*, targeting this folder, and select your Edge model in the manifest.
-- [ ] **Run it in the simulator.** Launch it to see the field on a simulated Edge. The simulator can play back a FIT file from a real ride so you can watch it react to real speed and heart rate data.
-- [ ] **Add a recorded field.** Add the `FitContributor` permission to `manifest.xml` and create one developer field that writes a counter or speed × 2.
-- [ ] **Sideload it to the Edge.** Run **Monkey C: Build for Device** to get a `.prg`, plug in the Edge, and copy it into `GARMIN/APPS`. On macOS, newer Edges mount as MTP devices, so use [OpenMTP](https://openmtp.ganeshrvel.com/) or Android File Transfer.
+- [ ] **Generate a developer key.** Run **Monkey C: Generate a Developer Key** and back it up somewhere safe. Keep it out of Git; the local key at `garmin/tools/developer_key` is ignored.
+- [ ] **Create the project.** Run **Monkey C: New Project** → *Data Field*, targeting `garmin/BikeSensor`, and select your Edge model in the manifest.
+- [ ] **Run it in the simulator.** Launch it to see the field on a simulated Edge. The simulator can play back a FIT file from a real ride.
+- [x] **Add a recorded field.** The app has the `FitContributor` permission and writes the `randoSense_speed_x2` record field (current speed × 2, in m/s). FIT record fields are saved about once per second or at Smart Recording intervals, so this is a recording smoke test—not a way to capture raw vibration samples.
+- [ ] **Sideload it to the Edge.** Run **Monkey C: Build for Device** to get a `.prg`, plug in the Edge, and copy it into `GARMIN/APPS`. On macOS, use [OpenMTP](https://openmtp.ganeshrvel.com/) to copy the file to the Edge.
 - [ ] **Add it to a data screen.** On the Edge: ride profile → Data Screens → pick a field slot → choose the field from the Connect IQ list.
-- [ ] **Record and verify.** Record a short ride (five minutes in the driveway is fine) and sync it. Download the original FIT file from Garmin Connect and run:
+- [ ] **Record and verify.** Record a short activity and sync it. Download the original FIT file from Garmin Connect, then run:
 
   ```sh
-  python3 -m venv .venv && source .venv/bin/activate
-  pip install -r tools/requirements.txt
-  python tools/verify_fit.py ~/Downloads/<activity>.fit
+  python3 -m venv .venv
+  source .venv/bin/activate
+  pip install -r garmin/tools/requirements.txt
+  python garmin/tools/verify_fit.py ~/Downloads/<activity>.fit --field randoSense_speed_x2
   ```
 
   An online FIT viewer also works.
+
+## Sensor firmware
+
+The `firmware/` directory is for the sensor firmware, initially targeting the nRF52840. The Edge app will act as the BLE central and the sensor as the peripheral. Board, firmware framework, and BLE service/protocol are still to be selected.

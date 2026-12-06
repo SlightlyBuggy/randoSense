@@ -14,12 +14,15 @@ developer_key*
 
 # Ride data (may contain location history)
 *.fit
-!tools/fixtures/*.fit
+!garmin/tools/fixtures/*.fit
 
 # Python
 __pycache__/
 *.pyc
 .venv/
+
+# nRF Connect SDK / Zephyr build output
+firmware/build/
 
 # OS / editor
 .DS_Store

@@ -2,7 +2,7 @@
 """Check that randoSense's developer field was recorded in a FIT file.
 
 Usage:
-    python tools/verify_fit.py path/to/ride.fit [--field NAME]
+    python garmin/tools/verify_fit.py path/to/ride.fit [--field NAME]
 
 Download the *original* FIT file from Garmin Connect (activity -> gear icon ->
 Export Original), unzip it, and point this script at the .fit file.
@@ -25,7 +25,7 @@ def main() -> int:
             if not isinstance(frame, fitdecode.FitDataMessage):
                 continue
             for f in frame.fields:
-                if not getattr(f, "is_developer_data", False):
+                if getattr(f, "field_type", None) != "devfield":
                     continue
                 name = f.name or f"dev_{f.def_num}"
                 units, count, first, _ = dev_fields.get(name, (f.units, 0, f.value, None))
