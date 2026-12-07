@@ -14,7 +14,7 @@ developer_key*
 
 # Ride data (may contain location history)
 *.fit
-!garmin/tools/fixtures/*.fit
+!ciq/tools/fixtures/*.fit
 
 # Python
 __pycache__/

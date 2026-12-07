@@ -2,7 +2,7 @@
 """Check that randoSense's developer field was recorded in a FIT file.
 
 Usage:
-    python garmin/tools/verify_fit.py path/to/ride.fit [--field NAME]
+    python ciq/tools/verify_fit.py path/to/ride.fit [--field NAME]
 
 Download the *original* FIT file from Garmin Connect (activity -> gear icon ->
 Export Original), unzip it, and point this script at the .fit file.
