@@ -1,0 +1,56 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## What this is
+
+A DIY bicycle vibration (road roughness) sensor, with apparent wind to follow. A Seeed XIAO nRF52840 Sense (BLE peripheral) sends sensor packets to a Garmin Edge 1050 running a Connect IQ data field (BLE central). The field writes the values into the ride FIT file as developer fields. A Python pipeline then processes the FIT files (bronze → silver → gold) into per-segment roughness, a heat map, and energy-model inputs. **Garmin handles time alignment and persistence.** Sensor values land in the same FIT records as GPS, speed, and power, so there is no separate logger or clock sync.
+
+There are three components: `firmware/` (Zephyr/NCS C), `ciq/<FieldName>/` (Monkey C; each data field gets its own project directory), and `pipeline/` (Python).
+
+## Source-of-truth documents
+
+- `docs/packet-spec.md` is the **only** definition of the BLE wire contract. Refer to it; do not copy packet layouts into code comments, instructions, or other docs.
+- The packet spec describes the *target* Packet v1 (11 bytes, versioned, 1 Hz, device `RideSensor`, UUIDs TBD). The **current prototype does not match it**: the firmware and CIQ field use a 4-byte smoke-test payload (`uint16 seq` + `uint16 vibration_rms_mg`, little-endian) at 10 Hz, device `randoSense`, service `9c4a1000-…`. The pipeline already decodes Packet v1. The spec's discrepancy table lists the differences.
+- When changing the protocol, update all three decoders/encoders and `test-vectors/packet-v1.csv` together. After v1 ships, an incompatible change requires bumping the version byte.
+- `docs/DESIGN.md` describes the intended architecture. Check the current source and the component READMEs before changing toolchains or moving directories.
+
+## Cross-cutting rules
+
+- Synthetic readings (the current firmware cycles 50–275 mg) must stay clearly marked as test data, separate from real IMU measurements.
+- FIT developer fields use real units. They are recorded at FIT record cadence (about 1 s, or Smart Recording intervals), not at the sensor's notification rate. Never imply that every notification is stored.
+
+## Firmware (`firmware/`)
+
+- Target: `xiao_ble/nrf52840`, nRF Connect SDK v3.4.3 / Zephyr. DESIGN.md lists Arduino + Bluefruit as the eventual target, but **do not switch toolchains** unless explicitly asked, and keep the docs in sync if you do.
+- Build from the repo root:
+  ```sh
+  NCS_DIR=/opt/nordic/ncs/v3.4.3
+  nrfutil toolchain-manager launch --ncs-version v3.4.3 --chdir "$NCS_DIR" -- \
+    west build -b xiao_ble/nrf52840 -d "$PWD/firmware/build" "$PWD/firmware"
+  ```
+  Output: `firmware/build/firmware/zephyr/zephyr.hex`.
+- The XIAO is the BLE peripheral. Do RMS and band processing on-device. Never stream raw IMU buffers. The IMU is the onboard LSM6DS3TR-C. Advertising must restart after a disconnect.
+
+## Connect IQ (`ciq/BikeSensor/`)
+
+- Edge 1050 data field. It needs API 3.1+ and the `BluetoothLowEnergy` permission. It is built through the VS Code Monkey C extension (`monkey.jungle` → `manifest.xml`). The developer key lives at `ciq/tools/developer_key` and is gitignored.
+- `BikeSensorBleDelegate.mc` runs the central workflow: scan for the service UUID → connect/pair → discover the characteristic → write the CCCD → handle notifications in `onCharacteristicChanged`. BLE requests must be serialized: start each step from the previous step's callback, and resume scanning after a disconnect. `BikeSensorView.mc` reads the latest value through the app and writes the `randoSense_vibration_rms_mg` FIT field.
+- Follow `docs/packet-spec.md` for decoding, validation, version handling, and unit conversion.
+- The simulator is not a BLE acceptance test. BLE must be validated on the real Edge.
+- To check a recorded activity: `pip install -r ciq/tools/requirements.txt && python ciq/tools/verify_fit.py <activity>.fit --field randoSense_vibration_rms_mg`
+
+## Pipeline (`pipeline/`)
+
+- Setup: `python3 -m venv .venv && source .venv/bin/activate && pip install -r pipeline/requirements.txt` (dependency: `fitdecode`).
+- Run (from the repo root; it is run as a module):
+  ```sh
+  python -m pipeline.process_activity <activity>.fit --packets-csv <samples.csv> --activity-id <id> --output-dir pipeline/output
+  ```
+  This writes `silver_records.csv` (one row per FIT record) and `manifest.json` to a directory keyed by activity ID and content hash. `pipeline/output/` is generated and must not be committed.
+- The packet CSV sidecar (`timestamp,packet_hex`) is a stand-in for testing before the hardware exists; it is not the real transport. Its timestamps must exactly match FIT record timestamps, and unmatched rows are rejected rather than shifted.
+- Tests:
+  - All: `python -m unittest discover -s pipeline/tests -v`
+  - Single test: `python -m unittest pipeline.tests.test_process_activity.PacketDecoderTests.test_decodes_shared_packet_vectors`
+- The intended bronze → silver → gold stages are described in `docs/DESIGN.md`. Validate packet and FIT decoding against the shared test vectors.
+- Invariants: never modify the original FIT inputs; keep ingest and reprocessing idempotent (activity identity + content hash); reject unsupported packet versions; omit invalid optional measurements; keep apparent wind separate from true wind (derive true wind using GPS velocity); keep map matching direction-aware and aggregate by segment pass.
