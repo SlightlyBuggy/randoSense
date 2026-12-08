@@ -103,6 +103,8 @@ test-vectors/      shared example packets + expected decoded values
 
 Runs on the home Kubernetes cluster. Orchestration via **Airflow 3 asset-aware scheduling** (or similar).
 
+The local prototype in `pipeline/process_activity.py` reads an unchanged FIT file, optionally joins manually supplied Packet v1 samples from a timestamped CSV sidecar, and writes a normalized per-record CSV plus a manifest keyed by activity ID and source-content hash. The sidecar is a temporary way to exercise decoding and FIT timestamp alignment while hardware is unavailable; production ingestion will use the developer fields recorded in FIT.
+
 ### Stage 1 — Ingest + per-second processing (bronze → silver)
 
 - Scheduled poll of Garmin Connect (`garminconnect` Python library) for new/changed activities

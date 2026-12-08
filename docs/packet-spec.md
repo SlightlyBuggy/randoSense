@@ -60,6 +60,8 @@ All multi-byte values are **unsigned, little-endian**.
 
 ## Test vectors
 
+The CSV file `test-vectors/packet-v1.csv` contains the same packets with expected decoded values for automated tests. Its timestamps are illustrative alignment keys for the pipeline sidecar; timestamps are not part of the BLE packet.
+
 | Hex | version | seq | vib_low (g) | vib_high (g) | wind speed (m/s) | wind dir (°) | flags |
 |---|---|---|---|---|---|---|---|
 | `01 2A 2C 03 AA 05 00 00 00 00 02` | 1 | 42 | 0.812 | 1.450 | — | — | imu_ok |

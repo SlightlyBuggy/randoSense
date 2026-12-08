@@ -24,6 +24,9 @@ __pycache__/
 # nRF Connect SDK / Zephyr build output
 firmware/build/
 
+# Pipeline-generated tables and manifests
+pipeline/output/
+
 # OS / editor
 .DS_Store
 .vscode/settings.json

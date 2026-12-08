@@ -14,7 +14,9 @@ randoSense/
 ├── ciq/
 │   ├── BikeSensor/       # First Connect IQ field project
 │   └── tools/            # FIT verification script and Python requirements
-└── firmware/             # Sensor firmware
+├── firmware/             # Sensor firmware
+├── pipeline/             # Local FIT + sensor-packet processing prototype
+└── test-vectors/         # Shared Packet v1 decoder vectors
 ```
 
 ## Connect IQ development
@@ -42,3 +44,7 @@ randoSense/
 ## Sensor firmware
 
 The `firmware/` directory contains a Zephyr BLE peripheral for the Seeed XIAO nRF52840 Sense. Its first milestone advertises a custom vibration service and sends synthetic 10 Hz RMS readings; IMU sampling and end-to-end hardware testing remain. See [firmware/README.md](firmware/README.md) for the GATT protocol and build instructions.
+
+## Pipeline prototype
+
+The local pipeline reads an original FIT file and optionally joins manually supplied Packet v1 samples from a timestamped CSV sidecar, leaving both inputs unchanged. It writes one normalized row per FIT record plus a content-hashed manifest. See [pipeline/README.md](pipeline/README.md) for setup and usage.
