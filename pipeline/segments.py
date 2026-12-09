@@ -26,8 +26,10 @@ from pathlib import Path
 from typing import Any
 
 from pipeline.map_match import VIBRATION_COLUMNS, optional_float
-from pipeline.network import Network, NetworkStroke
+from pipeline.network import Network, NetworkStroke, sha256_file
 
+# Bump when segment_passes.csv or segment_passes.json change shape.
+SUMMARY_SCHEMA_VERSION = 1
 # Points slower than this are treated as stopped and excluded from pass statistics.
 MIN_MOVING_SPEED_M_S = 1.0
 # A matched point farther than this from its OSM way means Valhalla and the network disagree
@@ -248,9 +250,10 @@ def segment_run(run_directory: Path, network: Network) -> dict[str, Any]:
             writer.writerow(pass_row(network.version, activity_id, segment_pass))
 
     summary = {
-        "schema_version": 1,
+        "schema_version": SUMMARY_SCHEMA_VERSION,
         "activity_id": activity_id,
         "content_sha256": summary_in.get("content_sha256"),
+        "matched_records_sha256": sha256_file(run_directory / "matched_records.csv"),
         "network_version": network.version,
         "network_source_sha256": network.meta.get("source_sha256"),
         "min_moving_speed_m_s": MIN_MOVING_SPEED_M_S,

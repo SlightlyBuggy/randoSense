@@ -48,6 +48,16 @@ python -m pipeline.segments pipeline/output/network/<version>/network.sqlite pip
 
 Set `VALHALLA_URL` or pass `--valhalla-url` to use another Valhalla instance. Segment IDs are only comparable within one network version; see the map-matching notes in `docs/DESIGN.md`.
 
+## Ingest (all steps)
+
+`pipeline/ingest.py` runs silver → map matching → segment passes for one or more FIT files, skipping steps whose recorded inputs still match (content hash, Valhalla tileset, network version, matched-records hash). With Valhalla running and one network built:
+
+```sh
+python -m pipeline.ingest ciq/BikeSensor/fit/*.fit
+```
+
+Garmin's `<number>_ACTIVITY.fit` names give the activity ID `<number>`. The network defaults to the only one under `pipeline/output/network/` (or `--network` / `$RANDOSENSE_NETWORK`). Each activity is independent: failures are reported, the rest still run, and the exit code is 1 if any failed. Code changes are not detected; use `--force` to rerun every step. `--activity-id` and `--packets-csv` work with a single FIT file.
+
 ## Tests
 
 ```sh

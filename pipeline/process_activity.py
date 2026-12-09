@@ -44,6 +44,7 @@ PACKET_COLUMNS = (
     "imu_ok",
 )
 ACTIVITY_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+GARMIN_FIT_NAME_PATTERN = re.compile(r"(\d+)_ACTIVITY", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -239,6 +240,26 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def source_hashes(fit_path: Path, packet_csv: Path | None) -> tuple[str, str | None, str]:
+    """Return the FIT hash, packet CSV hash, and the combined content hash of a run."""
+    fit_hash = sha256_file(fit_path)
+    packet_hash = sha256_file(packet_csv) if packet_csv is not None else None
+    run_digest = hashlib.sha256()
+    run_digest.update(bytes.fromhex(fit_hash))
+    run_digest.update(bytes.fromhex(packet_hash) if packet_hash is not None else b"no-packet-csv")
+    return fit_hash, packet_hash, run_digest.hexdigest()
+
+
+def run_directory_path(output_root: Path, activity_id: str, content_hash: str) -> Path:
+    return output_root / f"{activity_id}-{content_hash}"
+
+
+def default_activity_id(fit_path: Path) -> str:
+    """Activity ID from a FIT filename; Garmin's ``<id>_ACTIVITY.fit`` becomes ``<id>``."""
+    match = GARMIN_FIT_NAME_PATTERN.fullmatch(fit_path.stem)
+    return match.group(1) if match else fit_path.stem
+
+
 def process_activity(
     fit_path: Path,
     packet_csv: Path | None,
@@ -261,13 +282,8 @@ def process_activity(
             f"first unmatched timestamp: {first_unmatched}"
         )
 
-    fit_hash = sha256_file(fit_path)
-    packet_hash = sha256_file(packet_csv) if packet_csv is not None else None
-    run_digest = hashlib.sha256()
-    run_digest.update(bytes.fromhex(fit_hash))
-    run_digest.update(bytes.fromhex(packet_hash) if packet_hash is not None else b"no-packet-csv")
-    content_hash = run_digest.hexdigest()
-    run_directory = output_root / f"{activity_id}-{content_hash}"
+    fit_hash, packet_hash, content_hash = source_hashes(fit_path, packet_csv)
+    run_directory = run_directory_path(output_root, activity_id, content_hash)
     run_directory.mkdir(parents=True, exist_ok=True)
 
     table_path = run_directory / "silver_records.csv"
@@ -312,11 +328,14 @@ def main(argv: Iterable[str] | None = None) -> int:
         type=Path,
         help="optional timestamped Packet v1 CSV sidecar",
     )
-    parser.add_argument("--activity-id", help="activity ID (defaults to the FIT filename stem)")
+    parser.add_argument(
+        "--activity-id",
+        help="activity ID (default: the Garmin activity number or the FIT filename stem)",
+    )
     parser.add_argument("--output-dir", type=Path, default=Path("pipeline/output"))
     args = parser.parse_args(argv)
 
-    activity_id = args.activity_id or args.fit_file.stem
+    activity_id = args.activity_id or default_activity_id(args.fit_file)
     try:
         run_directory = process_activity(
             args.fit_file,

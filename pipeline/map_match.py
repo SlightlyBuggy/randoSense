@@ -31,6 +31,8 @@ from typing import Any
 from pipeline.process_activity import format_utc_timestamp, parse_utc_timestamp
 
 DEFAULT_VALHALLA_URL = "http://localhost:8002"
+# Bump when matched_records.csv, matched_edges.csv, or map_match.json change shape.
+SUMMARY_SCHEMA_VERSION = 3
 # A time gap longer than this ends a map-matching chunk; passes never span chunks.
 MAX_GAP_S = 30.0
 # Valhalla's default trace limit is 16000 points; stay well below it.
@@ -346,7 +348,7 @@ def map_match_run(
                 )
 
     summary = {
-        "schema_version": 3,
+        "schema_version": SUMMARY_SCHEMA_VERSION,
         "activity_id": manifest["activity_id"],
         "content_sha256": manifest.get("content_sha256"),
         "valhalla_version": status.get("version"),

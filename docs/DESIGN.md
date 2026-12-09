@@ -108,7 +108,8 @@ Runs on the home k3s cluster (3 nodes, managed in the `homelab` helmfile). Devel
 - **Batch work runs as Kubernetes CronJobs/Jobs, not long-running services.** Ingest, map matching, and model refits are per-activity or periodic. Start with CronJobs, as in the rain barrel chart; adopt Airflow only if stage dependencies become hard to manage with CronJobs.
 - **Long-running services** are only those that answer requests: Valhalla now; the tile server and heat-map page later.
 - **Database:** CloudNativePG cluster with a PostGIS image, 2 instances with required pod anti-affinity, backed up to GCS with barman (same pattern as the rain barrel chart). Silver records, segment passes, setups, and model outputs live here. Replicas protect against node loss, not data loss, so scheduled backups must be verified working (the rain barrel chart's scheduled backups currently are not).
-- **Raw FIT storage:** a dedicated randoSense GCS bucket (bronze), Standard class in `us-central1`, on the existing personal billing account, outside the cluster. Raw ride files are irreplaceable and the nodes use node-local storage over Wi-Fi; Garmin Connect keeps a second copy. Expected cost is $0: FIT files are ~200 KB per ride, well inside the 5 GB always-free allowance, which is shared with the rain barrel database backups (~0.4 GiB in Dec 2026).
+- **TODO — decide persistence for bronze, silver, and gold.** Leaning toward **Cloudflare R2** (S3-compatible, 10 GB free, no egress fees, Cloudflare already used for DNS) in place of the GCS bucket below. Decide: which layers live in object storage vs PostGIS (e.g. raw FIT in R2; silver tables in PostGIS, or Parquet in R2 with PostGIS for gold and geometry); bucket layout and object keys (activity ID + content hash); how the cluster gets credentials; and whether CNPG backups move to R2 as well. Until decided, outputs stay local under `pipeline/output/`.
+- **Raw FIT storage (provisional, see TODO above):** a dedicated randoSense GCS bucket (bronze), Standard class in `us-central1`, on the existing personal billing account, outside the cluster. Raw ride files are irreplaceable and the nodes use node-local storage over Wi-Fi; Garmin Connect keeps a second copy. Expected cost is $0: FIT files are ~200 KB per ride, well inside the 5 GB always-free allowance, which is shared with the rain barrel database backups (~0.4 GiB in Dec 2026).
 - **Database backups** must keep continuous WAL archiving enabled and set a `retentionPolicy`; do not copy the rain barrel chart's `skipWalArchiving` annotation. Verify backups with a test restore.
 - **Valhalla:** stateless Deployment, 2 replicas. Routing tiles are built from the OSM extract and either baked into the image or built per pod at startup, because local-path volumes cannot be shared across nodes.
 - **Configuration:** pipeline code reads the Valhalla URL, database DSN, and raw-file storage location from environment variables, so the same code runs under Docker Compose and as cluster Jobs.
@@ -120,7 +121,8 @@ The local prototype in `pipeline/process_activity.py` reads an unchanged FIT fil
 ### Stage 1 — Ingest + per-second processing (bronze → silver)
 
 - Scheduled poll of Garmin Connect (`garminconnect` Python library) for new/changed activities
-- Store raw FIT files **unchanged** in object storage (GCS). Raw files are immutable.
+- Store raw FIT files **unchanged** in object storage (GCS or Cloudflare R2; see the persistence TODO). Raw files are immutable.
+- `pipeline/ingest.py` runs the per-activity chain (silver records → map matching → segment passes) and skips steps whose recorded inputs are unchanged; it is the entry point a cluster Job will run.
 - Parse with `fitdecode` into per-second tables
 - **Idempotent:** keyed on activity ID + content hash; reprocessing is safe
 - **Setup metadata:**
@@ -182,6 +184,8 @@ ln RMS_i = r_s + k_b + α · ln v_i + e_i
 - Loop: update firmware → update data field → verify with LightBlue on phone → verify on Edge → record (indoor activity OK for most tests) → script pulls and plots the FIT file
 
 ## Open questions
+
+- Persistence for bronze, silver, and gold layers: Cloudflare R2 vs GCS, and object storage vs PostGIS per layer (see the TODO under Deployment architecture)
 
 - Target Packet v1 service / characteristic UUIDs (generate with `uuidgen`); the current prototype UUIDs are documented in `docs/packet-spec.md`
 - Final vibration band edges and sample rate (provisional values in packet spec)
