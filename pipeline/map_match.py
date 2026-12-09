@@ -9,10 +9,9 @@ Reads ``silver_records.csv`` from a ``process_activity`` run directory and write
   no GPS record landed on
 - ``map_match.json``: parameters, Valhalla version/tileset, and counts
 
-Segments and segment passes are built across all activities by ``pipeline.segments``, so that
-every ride uses the same segment definitions. Valhalla edges are *directed*, so the two
-directions of a road are different edges. Edge IDs are only stable for one Valhalla tileset:
-after rebuilding the tiles, every activity must be re-matched.
+``pipeline.segments`` then places the matched records on the map-derived segments built by
+``pipeline.network``, using each record's OSM way ID and matched position. Valhalla edge IDs are
+only stable for one Valhalla tileset; the OSM way IDs used downstream come from the extract.
 """
 
 from __future__ import annotations
@@ -69,6 +68,7 @@ MATCHED_RECORD_COLUMNS = (
     "matched_longitude_deg",
     "distance_from_trace_m",
     "edge_id",
+    "way_id",
     "distance_along_edge",
 )
 MATCHED_EDGE_COLUMNS = (
@@ -321,6 +321,7 @@ def map_match_run(
                         "matched_longitude_deg": match.matched_longitude,
                         "distance_from_trace_m": match.distance_from_trace_m,
                         "edge_id": match.edge.edge_id if match.edge else None,
+                        "way_id": match.edge.way_id if match.edge else None,
                         "distance_along_edge": match.distance_along_edge,
                     }
                 )
@@ -345,7 +346,7 @@ def map_match_run(
                 )
 
     summary = {
-        "schema_version": 2,
+        "schema_version": 3,
         "activity_id": manifest["activity_id"],
         "content_sha256": manifest.get("content_sha256"),
         "valhalla_version": status.get("version"),

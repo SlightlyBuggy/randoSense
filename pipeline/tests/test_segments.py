@@ -10,35 +10,19 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from pipeline.map_match import (  # noqa: E402
-    MATCHED_EDGE_COLUMNS,
-    MATCHED_RECORD_COLUMNS,
-    VIBRATION_COLUMNS,
-)
-from pipeline.segments import (  # noqa: E402
-    Activity,
-    EdgeInfo,
-    build_chains,
-    build_passes,
-    build_segments,
-    find_run_directories,
-    merge_edge_info,
-    pass_row,
-)
+from pipeline.map_match import MATCHED_RECORD_COLUMNS  # noqa: E402
+from pipeline.network import Network, build_network  # noqa: E402
+from pipeline.segments import build_passes, pass_row, place_records, segment_run  # noqa: E402
+from pipeline.tests.test_network import DEG_M, osm_xml  # noqa: E402
 
-
-def info(edge_id: int, length_m: float) -> EdgeInfo:
-    return EdgeInfo(edge_id, length_m, "service_other", "paved_smooth", "cycleway", "Trail")
-
-
-def edge_table(*edges: EdgeInfo) -> dict[int, EdgeInfo]:
-    return {edge.edge_id: edge for edge in edges}
+# Stroke 10 runs east along the equator from lon 0 to lon 0.0025 (~278 m, 4 segments of ~69.5 m).
 
 
 def record(
     second: int,
-    edge_id: int | None,
-    fraction: float | None,
+    lon: float | None,
+    way_id: int | None = 10,
+    lat: float = 0.0,
     chunk: int = 0,
     speed: float = 5.0,
     vib_low: float | None = None,
@@ -48,94 +32,103 @@ def record(
         timestamp=f"2026-11-29T18:41:{second:02d}Z",
         chunk_index=str(chunk),
         speed_m_s=str(speed),
-        edge_id="" if edge_id is None else str(edge_id),
-        distance_along_edge="" if fraction is None else str(fraction),
-        match_type="unmatched" if edge_id is None else "matched",
+        match_type="unmatched" if lon is None else "matched",
     )
+    if lon is not None:
+        row.update(
+            way_id=str(way_id),
+            matched_latitude_deg=str(lat),
+            matched_longitude_deg=str(lon),
+        )
     if vib_low is not None:
         row["vib_rms_low_g"] = str(vib_low)
     return row
 
 
-class ChainTests(unittest.TestCase):
-    def test_joins_linear_path_and_absorbs_short_edges(self) -> None:
-        edges = edge_table(info(1, 100), info(2, 3), info(3, 47), info(4, 2))
-        [chain] = build_chains([[1, 2, 3, 4]], edges)
-        self.assertEqual([edge.edge_id for edge in chain.edges], [1, 2, 3, 4])
-        self.assertEqual(chain.length_m, 152)
-        self.assertEqual(chain.bin_count, 2)
-        self.assertEqual(chain.bin_length_m, 76)
-        self.assertEqual(chain.segment_id(1), "1:1")
-
-    def test_branch_ends_chain(self) -> None:
-        edges = edge_table(info(1, 80), info(2, 80), info(3, 80), info(4, 80))
-        chains = build_chains([[1, 2, 3], [1, 2, 4]], edges)
-        self.assertEqual(
-            sorted([edge.edge_id for edge in chain.edges] for chain in chains),
-            [[1, 2], [3], [4]],
-        )
-
-    def test_merge_point_ends_chain(self) -> None:
-        edges = edge_table(info(1, 80), info(2, 80), info(3, 80))
-        chains = build_chains([[1, 3], [2, 3]], edges)
-        self.assertEqual(len(chains), 3)
-
-    def test_chains_do_not_depend_on_ride_order(self) -> None:
-        edges = edge_table(info(1, 80), info(2, 80), info(3, 80), info(4, 80))
-        first = build_chains([[1, 2, 3], [2, 3, 4]], edges)
-        second = build_chains([[2, 3, 4], [1, 2, 3]], edges)
-        self.assertEqual(
-            [[edge.edge_id for edge in chain.edges] for chain in first],
-            [[edge.edge_id for edge in chain.edges] for chain in second],
-        )
-
-    def test_loop_breaks_at_lowest_edge(self) -> None:
-        edges = edge_table(info(7, 80), info(5, 80), info(9, 80))
-        [chain] = build_chains([[9, 5, 7, 9]], edges)
-        self.assertEqual([edge.edge_id for edge in chain.edges], [5, 7, 9])
-
-    def test_keeps_longest_reported_edge_length(self) -> None:
-        merged = merge_edge_info([info(1, 40), info(1, 120), info(1, 60)])
-        self.assertEqual(merged[1].length_m, 120)
+def metres(lon_m: float) -> float:
+    """Longitude (degrees) of a point `lon_m` metres east along the equator."""
+    return lon_m / DEG_M
 
 
-class PassTests(unittest.TestCase):
-    def setUp(self) -> None:
-        # One 150 m chain (two 75 m segments): 1 (70 m) → 2 (5 m, a junction piece) → 3 (75 m).
-        self.chains = build_chains(
-            [[1, 2, 3]], edge_table(info(1, 70), info(2, 5), info(3, 75))
-        )
+def way_at(lon_m: float) -> int:
+    """Way of stroke 10 at a distance east: 10 (0-111 m), bridge 11 (111-113 m), 12 after."""
+    return 10 if lon_m < 111.2 else (11 if lon_m < 113.4 else 12)
+
+
+class SegmentTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.temp_dir = tempfile.TemporaryDirectory()
+        root = Path(cls.temp_dir.name)
+        osm_path = root / "test.osm"
+        osm_path.write_text(osm_xml(), encoding="utf-8")
+        cls.network = Network(build_network(osm_path, root / "network"))
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.network.close()
+        cls.temp_dir.cleanup()
 
     def passes(self, records: list[dict[str, str]]):
-        activity = Activity("ride", None, None, [[1, 2, 3]], records)
-        return build_passes(activity, self.chains)
+        placed, _ = place_records(records, self.network)
+        return build_passes(placed)
 
-    def test_pass_continues_across_short_edge(self) -> None:
-        passes = self.passes([
-            record(0, 1, 0.8),   # 56 m
-            record(1, 2, 0.5),   # 72.5 m
-            record(2, 3, 0.0),   # 75 m: second segment
-            record(3, 3, 0.5),
-        ])
-        self.assertEqual([p.segment_id for p in passes], ["1:0", "1:1"])
-        self.assertEqual([len(p.points) for p in passes], [2, 2])
+    def test_ride_across_short_bridge_stays_on_one_stroke(self) -> None:
+        # 10 m steps from 100 m to 180 m cross way 10 -> bridge 11 -> way 12.
+        positions = [100 + 10 * i for i in range(9)]
+        positions[1] = 112  # on the bridge
+        records = [record(i, metres(m), way_id=way_at(m)) for i, m in enumerate(positions)]
+        passes = self.passes(records)
+        # Segment boundaries are at ~69.5 m intervals: 139 m separates segments 1 and 2.
+        self.assertEqual([p.segment_id for p in passes], ["10:1:f", "10:2:f"])
+        self.assertEqual([len(p.points) for p in passes], [4, 5])
 
-    def test_unmatched_record_and_chunk_boundary_end_pass(self) -> None:
-        passes = self.passes([
-            record(0, 1, 0.1),
-            record(1, None, None),
-            record(2, 1, 0.3),
-            record(3, 1, 0.5, chunk=1),
-        ])
-        self.assertEqual([p.segment_id for p in passes], ["1:0", "1:0", "1:0"])
+    def test_westbound_ride_uses_reverse_segments(self) -> None:
+        records = [record(i, metres(60 - 10 * i)) for i in range(4)]
+        passes = self.passes(records)
+        self.assertEqual([p.segment_id for p in passes], ["10:0:r"])
+
+    def test_stopped_points_take_neighbouring_direction(self) -> None:
+        positions = [20, 30, 40, 40, 40, 40, 40, 40, 40, 40, 50]
+        records = [
+            record(i, metres(m), speed=0.0 if 3 <= i <= 9 else 5.0)
+            for i, m in enumerate(positions)
+        ]
+        passes = self.passes(records)
+        self.assertEqual([p.segment_id for p in passes], ["10:0:f"])
+        self.assertEqual(len(passes[0].points), len(positions))
+
+    def test_fully_stationary_run_is_not_placed_in_a_segment(self) -> None:
+        records = [record(i, metres(40), speed=0.0) for i in range(5)]
+        self.assertEqual(self.passes(records), [])
+
+    def test_unplaced_records_and_chunks_end_passes(self) -> None:
+        records = [
+            record(0, metres(10)), record(1, metres(20)),
+            record(2, None),                                  # unmatched
+            record(3, metres(30)), record(4, metres(40)),
+            record(5, metres(50), way_id=999),               # way not in network
+            record(6, metres(55)), record(7, metres(60)),
+            record(8, metres(62), lat=0.001),                # 111 m off the way
+            record(9, metres(64), chunk=1), record(10, metres(66), chunk=1),
+        ]
+        placed, counts = place_records(records, self.network)
+        self.assertEqual(
+            counts, {"unmatched": 1, "way_not_in_network": 1, "too_far_from_way": 1}
+        )
+        passes = build_passes(placed)
+        self.assertEqual([len(p.points) for p in passes], [2, 2, 2, 2])
+        self.assertTrue(all(p.segment_id == "10:0:f" for p in passes))
 
     def test_pass_statistics_exclude_stopped_points(self) -> None:
-        [segment_pass] = self.passes([
-            record(0, 1, 0.0, speed=4.0, vib_low=0.5),
-            record(1, 1, 0.1, speed=0.2, vib_low=9.0),  # stopped: excluded
-            record(2, 1, 0.75, speed=9.0, vib_low=2.0),
-        ])
-        row = pass_row("ride", segment_pass)
+        records = [
+            record(0, metres(5), speed=4.0, vib_low=0.5),
+            record(1, metres(6), speed=0.2, vib_low=9.0),  # stopped: excluded from stats
+            record(2, metres(40), speed=9.0, vib_low=2.0),
+        ]
+        [segment_pass] = self.passes(records)
+        row = pass_row("v1", "ride", segment_pass)
+        self.assertEqual(row["segment_id"], "10:0:f")
         self.assertEqual(row["point_count"], 3)
         self.assertEqual(row["moving_point_count"], 2)
         self.assertAlmostEqual(row["mean_log_speed"], (math.log(4.0) + math.log(9.0)) / 2)
@@ -143,85 +136,31 @@ class PassTests(unittest.TestCase):
             row["median_log_vib_rms_low_g"], (math.log(0.5) + math.log(2.0)) / 2
         )
         self.assertIsNone(row["median_log_vib_rms_high_g"])
-        self.assertAlmostEqual(row["segment_coverage"], 0.7)
+        self.assertAlmostEqual(row["segment_coverage"], 35 / row["segment_length_m"], places=2)
 
-
-class BuildSegmentsTests(unittest.TestCase):
-    def write_run(
-        self,
-        root: Path,
-        activity_id: str,
-        path: list[tuple[int, float]],
-        records: list[dict[str, str]],
-        tileset: int = 1,
-    ) -> None:
-        run = root / f"{activity_id}-hash"
-        run.mkdir()
-        (run / "map_match.json").write_text(
-            json.dumps({
-                "activity_id": activity_id,
-                "content_sha256": f"sha-{activity_id}",
-                "valhalla_tileset_last_modified": tileset,
-            }),
-            encoding="utf-8",
-        )
-        with (run / "matched_edges.csv").open("w", newline="", encoding="utf-8") as out:
-            writer = csv.DictWriter(out, fieldnames=MATCHED_EDGE_COLUMNS)
-            writer.writeheader()
-            for order, (edge_id, length) in enumerate(path):
-                writer.writerow({
-                    "chunk_index": 0, "edge_order": order, "edge_id": edge_id,
-                    "way_id": 1, "length_m": length, "road_class": "service_other",
-                    "surface": "paved_smooth", "road_use": "cycleway",
-                    "road_names": "Trail",
-                })
-        with (run / "matched_records.csv").open("w", newline="", encoding="utf-8") as out:
-            writer = csv.DictWriter(out, fieldnames=MATCHED_RECORD_COLUMNS)
-            writer.writeheader()
-            writer.writerows(records)
-
-    def test_builds_shared_segments_for_all_rides(self) -> None:
+    def test_segment_run_writes_outputs(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
-            root = Path(temp_dir)
-            # Ride b starts partway along edge 1, so its edge 1 length is partial.
-            self.write_run(root, "b", [(1, 30.0), (2, 4.0), (3, 76.0)],
-                           [record(0, 1, 0.9), record(1, 3, 0.5)])
-            self.write_run(root, "a", [(1, 70.0), (2, 4.0), (3, 76.0)],
-                           [record(0, 1, 0.2), record(1, 3, 0.9)])
-            out = root / "segments"
-            summary = build_segments(find_run_directories(root), out)
-
-            self.assertEqual(summary["edge_count"], 3)
-            self.assertEqual(summary["chain_count"], 1)
-            self.assertEqual(summary["segment_count"], 2)
-            self.assertEqual(summary["short_segment_count"], 0)
-            self.assertEqual(list(summary["activities"]), ["a", "b"])
-
-            with (out / "segments.csv").open(newline="", encoding="utf-8") as segments_file:
-                segments = list(csv.DictReader(segments_file))
-            self.assertEqual([s["segment_id"] for s in segments], ["1:0", "1:1"])
-            self.assertEqual([s["length_m"] for s in segments], ["75.0", "75.0"])
-            self.assertEqual(segments[0]["edge_ids"], "1|2|3")  # edge 3 starts at 74 m
-            self.assertEqual(segments[1]["edge_ids"], "3")
-
-            with (out / "segment_passes.csv").open(newline="", encoding="utf-8") as passes_file:
-                passes = list(csv.DictReader(passes_file))
-            self.assertEqual(
-                [(p["activity_id"], p["segment_id"]) for p in passes],
-                [("a", "1:0"), ("a", "1:1"), ("b", "1:0"), ("b", "1:1")],
+            run = Path(temp_dir)
+            (run / "map_match.json").write_text(
+                json.dumps({"activity_id": "ride", "content_sha256": "abc"}), encoding="utf-8"
             )
+            with (run / "matched_records.csv").open("w", newline="", encoding="utf-8") as out:
+                writer = csv.DictWriter(out, fieldnames=MATCHED_RECORD_COLUMNS)
+                writer.writeheader()
+                writer.writerows([record(i, metres(10 + 20 * i)) for i in range(6)])
 
-            # Re-running over the same inputs (with the output inside the root) is repeatable.
-            again = build_segments(find_run_directories(root), out)
-            self.assertEqual(again, summary)
+            summary = segment_run(run, self.network)
+            self.assertEqual(summary["network_version"], self.network.version)
+            self.assertEqual(summary["placed_count"], 6)
+            self.assertEqual(summary["segment_pass_count"], 2)
 
-    def test_rejects_mixed_tilesets(self) -> None:
-        with tempfile.TemporaryDirectory() as temp_dir:
-            root = Path(temp_dir)
-            self.write_run(root, "a", [(1, 80.0)], [record(0, 1, 0.5)], tileset=1)
-            self.write_run(root, "b", [(1, 80.0)], [record(0, 1, 0.5)], tileset=2)
-            with self.assertRaisesRegex(ValueError, "different Valhalla tilesets"):
-                build_segments(find_run_directories(root), root / "segments")
+            with (run / "segment_passes.csv").open(newline="", encoding="utf-8") as passes_file:
+                rows = list(csv.DictReader(passes_file))
+            self.assertEqual([r["segment_id"] for r in rows], ["10:0:f", "10:1:f"])
+            self.assertEqual({r["network_version"] for r in rows}, {self.network.version})
+
+            # Re-running gives the same result.
+            self.assertEqual(segment_run(run, self.network), summary)
 
 
 if __name__ == "__main__":

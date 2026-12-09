@@ -28,21 +28,25 @@ To parse an FIT without a packet sidecar, omit `--packets-csv`.
 
 ## Map matching and segment passes
 
-Map matching has two steps:
+Segments come from the map, not from rides, so every step below except the network build is per activity:
 
-1. `pipeline/map_match.py` matches one processed run with Valhalla and writes `matched_records.csv` (each GPS record's matched edge, plus speed and vibration), `matched_edges.csv` (the ordered edge path), and `map_match.json` into the run directory.
-2. `pipeline/segments.py` joins the edges seen across **all** matched runs into ~75 m segments shared by every ride and writes `segments.csv`, `segment_passes.csv`, and `segments.json` to `pipeline/output/segments/`. Re-run it after matching any new activity; segment definitions can change as rides are added.
+1. `pipeline/network.py` builds the segmentation once from the OSM extract: ways joined into strokes, each cut into ~75 m segments in both directions. It writes `pipeline/output/network/<version>/network.sqlite`; the version is a hash of the extract and parameters, and rebuilding the same inputs reuses it.
+2. `pipeline/map_match.py` matches one processed run with Valhalla and writes `matched_records.csv` (each GPS record's matched edge, OSM way, and position, plus speed and vibration), `matched_edges.csv` (the ordered edge path), and `map_match.json` into the run directory.
+3. `pipeline/segments.py` places one or more matched runs on the network and writes `segment_passes.csv` and `segment_passes.json` into each run directory.
 
-Start Valhalla locally from the repository root; the first start downloads the Kansas OSM extract and builds routing tiles into a Docker volume, which takes several minutes:
+Start Valhalla locally from the repository root; the first start downloads the Kansas OSM extract and builds routing tiles into a Docker volume, which takes several minutes. Build the network from the **same** extract Valhalla used, copied out of its volume:
 
 ```sh
 docker compose up -d valhalla
 curl http://localhost:8002/status   # ready when this returns JSON
-python -m pipeline.map_match pipeline/output/<activity-id>-<hash>   # each activity
-python -m pipeline.segments                                         # all activities
+mkdir -p pipeline/output/osm
+docker compose cp valhalla:/custom_files/kansas-latest.osm.pbf pipeline/output/osm/
+python -m pipeline.network pipeline/output/osm/kansas-latest.osm.pbf   # once per extract (~30 s)
+python -m pipeline.map_match pipeline/output/<activity-id>-<hash>
+python -m pipeline.segments pipeline/output/network/<version>/network.sqlite pipeline/output/<activity-id>-<hash>
 ```
 
-Set `VALHALLA_URL` or pass `--valhalla-url` to use another Valhalla instance. Segment IDs depend on the Valhalla tileset; see the map-matching notes in `docs/DESIGN.md`.
+Set `VALHALLA_URL` or pass `--valhalla-url` to use another Valhalla instance. Segment IDs are only comparable within one network version; see the map-matching notes in `docs/DESIGN.md`.
 
 ## Tests
 
