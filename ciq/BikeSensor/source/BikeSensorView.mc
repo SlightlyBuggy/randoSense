@@ -6,6 +6,11 @@ import Toybox.Time;
 import Toybox.WatchUi;
 
 class BikeSensorView extends WatchUi.SimpleDataField {
+    // FIT's invalid value for uint16. A contributor field repeats its last
+    // value until set again, so write this when there is no current reading;
+    // FIT readers decode it as missing.
+    private const FIT_UINT16_INVALID = 0xFFFF;
+
     var vibrationRmsField as FitContributor.Field;
 
     function initialize() {
@@ -26,6 +31,7 @@ class BikeSensorView extends WatchUi.SimpleDataField {
             vibrationRmsField.setData(vibrationRmsMg);
             return vibrationRmsMg;
         }
+        vibrationRmsField.setData(FIT_UINT16_INVALID);
         return "--";
     }
 }
