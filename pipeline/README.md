@@ -26,6 +26,24 @@ The output contains `silver_records.csv` (one row per FIT record) and `manifest.
 
 To parse an FIT without a packet sidecar, omit `--packets-csv`.
 
+## Map matching and segment passes
+
+Map matching has two steps:
+
+1. `pipeline/map_match.py` matches one processed run with Valhalla and writes `matched_records.csv` (each GPS record's matched edge, plus speed and vibration), `matched_edges.csv` (the ordered edge path), and `map_match.json` into the run directory.
+2. `pipeline/segments.py` joins the edges seen across **all** matched runs into ~75 m segments shared by every ride and writes `segments.csv`, `segment_passes.csv`, and `segments.json` to `pipeline/output/segments/`. Re-run it after matching any new activity; segment definitions can change as rides are added.
+
+Start Valhalla locally from the repository root; the first start downloads the Kansas OSM extract and builds routing tiles into a Docker volume, which takes several minutes:
+
+```sh
+docker compose up -d valhalla
+curl http://localhost:8002/status   # ready when this returns JSON
+python -m pipeline.map_match pipeline/output/<activity-id>-<hash>   # each activity
+python -m pipeline.segments                                         # all activities
+```
+
+Set `VALHALLA_URL` or pass `--valhalla-url` to use another Valhalla instance. Segment IDs depend on the Valhalla tileset; see the map-matching notes in `docs/DESIGN.md`.
+
 ## Tests
 
 ```sh

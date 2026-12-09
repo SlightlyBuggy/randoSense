@@ -1,0 +1,23 @@
+# Local development services for the pipeline. See pipeline/README.md.
+services:
+  valhalla:
+    image: ghcr.io/valhalla/valhalla-scripted:latest
+    ports:
+      - "8002:8002"
+    environment:
+      # Kansas covers current rides (the Kansas City area). See docs/DESIGN.md before changing regions:
+      # rebuilding tiles changes Valhalla edge IDs, so every ride must be re-matched.
+      tile_urls: https://download.geofabrik.de/north-america/us/kansas/kansas-latest.osm.pbf
+      use_tiles_ignore_pbf: "True"
+      force_rebuild: "False"
+      build_elevation: "False"
+      build_admins: "True"
+      build_time_zones: "True"
+      build_transit: "False"
+      serve_tiles: "True"
+      server_threads: "2"
+    volumes:
+      - valhalla_tiles:/custom_files
+
+volumes:
+  valhalla_tiles:

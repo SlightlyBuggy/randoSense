@@ -101,14 +101,26 @@ test-vectors/      shared example packets + expected decoded values
 
 ## Component 3: Pipeline (`pipeline/`)
 
-Runs on the home Kubernetes cluster. Orchestration via **Airflow 3 asset-aware scheduling** (or similar).
+Runs on the home k3s cluster (3 nodes, managed in the `homelab` helmfile). Develop locally first against a Docker Compose stack that mirrors the cluster services.
+
+### Deployment architecture
+
+- **Batch work runs as Kubernetes CronJobs/Jobs, not long-running services.** Ingest, map matching, and model refits are per-activity or periodic. Start with CronJobs, as in the rain barrel chart; adopt Airflow only if stage dependencies become hard to manage with CronJobs.
+- **Long-running services** are only those that answer requests: Valhalla now; the tile server and heat-map page later.
+- **Database:** CloudNativePG cluster with a PostGIS image, 2 instances with required pod anti-affinity, backed up to GCS with barman (same pattern as the rain barrel chart). Silver records, segment passes, setups, and model outputs live here. Replicas protect against node loss, not data loss, so scheduled backups must be verified working (the rain barrel chart's scheduled backups currently are not).
+- **Raw FIT storage:** a dedicated randoSense GCS bucket (bronze), Standard class in `us-central1`, on the existing personal billing account, outside the cluster. Raw ride files are irreplaceable and the nodes use node-local storage over Wi-Fi; Garmin Connect keeps a second copy. Expected cost is $0: FIT files are ~200 KB per ride, well inside the 5 GB always-free allowance, which is shared with the rain barrel database backups (~0.4 GiB in Dec 2026).
+- **Database backups** must keep continuous WAL archiving enabled and set a `retentionPolicy`; do not copy the rain barrel chart's `skipWalArchiving` annotation. Verify backups with a test restore.
+- **Valhalla:** stateless Deployment, 2 replicas. Routing tiles are built from the OSM extract and either baked into the image or built per pod at startup, because local-path volumes cannot be shared across nodes.
+- **Configuration:** pipeline code reads the Valhalla URL, database DSN, and raw-file storage location from environment variables, so the same code runs under Docker Compose and as cluster Jobs.
+- **Helm chart** lives in this repo under `helm/` (like `personalSite`) and is referenced from the `homelab` helmfile.
+- **OSM extract:** Geofabrik Kansas (`north-america/us/kansas/kansas-latest.osm.pbf`). Current rides are in the Kansas City area, entirely in Kansas. Add Missouri, or clip a Kansas City metro bounding box from both, if rides cross the state line.
 
 The local prototype in `pipeline/process_activity.py` reads an unchanged FIT file, optionally joins manually supplied Packet v1 samples from a timestamped CSV sidecar, and writes a normalized per-record CSV plus a manifest keyed by activity ID and source-content hash. The sidecar is a temporary way to exercise decoding and FIT timestamp alignment while hardware is unavailable; production ingestion will use the developer fields recorded in FIT.
 
 ### Stage 1 — Ingest + per-second processing (bronze → silver)
 
 - Scheduled poll of Garmin Connect (`garminconnect` Python library) for new/changed activities
-- Store raw FIT files **unchanged** in object storage (MinIO). Raw files are immutable.
+- Store raw FIT files **unchanged** in object storage (GCS). Raw files are immutable.
 - Parse with `fitdecode` into per-second tables
 - **Idempotent:** keyed on activity ID + content hash; reprocessing is safe
 - **Setup metadata:**
@@ -116,6 +128,11 @@ The local prototype in `pipeline/process_activity.py` reads an unchanged FIT fil
   - Bike per activity from **Garmin Connect gear assignment**
   - **Per-ride overrides** parsed from the activity description, e.g. `psi 35/40`
 - **Map matching:** Valhalla map matching to OpenStreetMap; split ways into fixed **50–100 m segments**, **direction-aware**
+  - Per activity, `pipeline/map_match.py` matches the trace with Valhalla `trace_attributes` (bicycle costing) and records each GPS record's *directed* edge and the ordered edge path. Directed edges make segments direction-aware: the two directions of a road are different edges.
+  - Across all activities, `pipeline/segments.py` builds the segments. Valhalla splits roads at every junction, so many edges are a few metres long: too short to hold enough 1 Hz samples (5–8 m apart at riding speed) for a stable per-pass median. Edges are joined into *chains* where, across every activity, edge A is always followed by B and B always preceded by A; any branch seen in any ride ends a chain. Each chain is cut into `round(length / 75 m)` equal segments, ID `<first edge id>:<bin>`. Chain-based segments are identical for every ride and don't depend on the direction a ride enters a junction.
+  - Merging trades away detail below roughly one segment (e.g. a rough road crossing averaged into its 75 m segment). The 1 Hz RMS data cannot localize features that small reliably anyway; locating them is the job of spot detection (Stage 3).
+  - Segment definitions depend on the full set of activities (a new branch splits a chain) and on the Valhalla tileset, so `segments.py` re-runs over all matched activities and rewrites its output. Rebuilding tiles (new OSM extract) requires re-matching every activity; `map_match.json` records the Valhalla version and tileset timestamp, and `segments.py` refuses mixed tilesets.
+  - Traces are split at time gaps > 30 s; a pass ends at a segment change, an unmatched point, or such a gap. Points below 1 m/s are excluded from pass statistics.
 - Aggregate to **one row per segment per pass**: median log RMS, mean log speed, setup ID
 
 ### Stage 2 — Segment roughness model (gold)
@@ -136,6 +153,8 @@ ln RMS_i = r_s + k_b + α · ln v_i + e_i
 - Output per segment: normalized roughness, standard error, pass count
 
 ### Stage 3 — Consumers
+
+- **Spot detection (later):** flag individual 1 Hz samples well above their segment's typical level (e.g. a robust z-score against the segment's normalized roughness at that speed), and place each at its matched point from `matched_records.csv` rather than at segment grain. Cluster flags that recur at the same place across rides to find persistent features such as rough road crossings, broken joints, or bridge decks; show them as point markers on the heat map.
 
 - **Heat map:** PostGIS → vector tiles (Martin or pg_tileserv) → MapLibre page; color = roughness, opacity = confidence
 - **Energy model:** `Crr_eff = Crr_smooth + c · normalized_roughness`; calibrate `c` with virtual-elevation (Chung) estimates where power data exists

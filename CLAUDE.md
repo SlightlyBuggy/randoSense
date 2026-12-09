@@ -48,6 +48,8 @@ There are three components: `firmware/` (Zephyr/NCS C), `ciq/<FieldName>/` (Monk
   python -m pipeline.process_activity <activity>.fit --packets-csv <samples.csv> --activity-id <id> --output-dir pipeline/output
   ```
   This writes `silver_records.csv` (one row per FIT record) and `manifest.json` to a directory keyed by activity ID and content hash. `pipeline/output/` is generated and must not be committed.
+- Map matching: `docker compose up -d valhalla` (repo-root `compose.yaml`; Kansas OSM tiles in a Docker volume, first build takes minutes), then `python -m pipeline.map_match pipeline/output/<run-dir>` per activity and `python -m pipeline.segments` across all activities. HTTP uses only the standard library; tests stub Valhalla.
+- Segments are built corpus-wide, not per ride: `segments.py` joins Valhalla directed edges into chains wherever every ride continues the same way, then cuts chains into ~75 m segments (ID `<first edge id>:<bin>`). Segment IDs change when activities are added or Valhalla tiles are rebuilt, so always rebuild segments from all matched activities; never combine passes from different segment builds.
 - The packet CSV sidecar (`timestamp,packet_hex`) is a stand-in for testing before the hardware exists; it is not the real transport. Its timestamps must exactly match FIT record timestamps, and unmatched rows are rejected rather than shifted.
 - Tests:
   - All: `python -m unittest discover -s pipeline/tests -v`
