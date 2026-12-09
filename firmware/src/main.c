@@ -45,9 +45,11 @@ static void notification_ccc_changed(const struct bt_gatt_attr *attr, uint16_t v
 	(void)attr;
 
 	if ((value & BT_GATT_CCC_NOTIFY) != 0U) {
+		LOG_INF("Notifications enabled");
 		atomic_set(&notifications_enabled, 1);
 		k_work_schedule(&notification_work, K_NO_WAIT);
 	} else {
+		LOG_INF("Notifications disabled");
 		atomic_clear(&notifications_enabled);
 		(void)k_work_cancel_delayable(&notification_work);
 	}
@@ -96,24 +98,47 @@ static int start_advertising(void)
 		scan_response_data, ARRAY_SIZE(scan_response_data));
 }
 
+static void connected(struct bt_conn *conn, uint8_t err)
+{
+	char addr[BT_ADDR_LE_STR_LEN];
+
+	bt_addr_le_to_str(bt_conn_get_dst(conn), addr, sizeof(addr));
+	if (err != 0U) {
+		LOG_WRN("Connection to %s failed (0x%02x)", addr, err);
+		return;
+	}
+	LOG_INF("Connected to %s", addr);
+}
+
 static void disconnected(struct bt_conn *conn, uint8_t reason)
 {
-	int err;
-
 	(void)conn;
-	(void)reason;
+
+	LOG_INF("Disconnected (reason 0x%02x)", reason);
 	atomic_clear(&notifications_enabled);
 	(void)k_work_cancel_delayable(&notification_work);
+}
 
-	err = start_advertising();
+/*
+ * Restart advertising once the connection object has been released. Doing it
+ * from disconnected() fails with -ENOMEM because the connection still counts
+ * against CONFIG_BT_MAX_CONN at that point.
+ */
+static void recycled(void)
+{
+	int err = start_advertising();
 
 	if (err != 0 && err != -EALREADY) {
 		LOG_ERR("Failed to restart advertising after disconnect (%d)", err);
+		return;
 	}
+	LOG_INF("Advertising restarted");
 }
 
 BT_CONN_CB_DEFINE(rando_sense_connection_callbacks) = {
+	.connected = connected,
 	.disconnected = disconnected,
+	.recycled = recycled,
 };
 
 int main(void)

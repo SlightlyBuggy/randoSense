@@ -27,4 +27,19 @@ nrfutil toolchain-manager launch --ncs-version v3.4.3 \
   -d "$PWD/firmware/build" "$PWD/firmware"
 ```
 
-The firmware image is written to `firmware/build/firmware/zephyr/zephyr.hex`. Sensor-driver integration and flashing instructions will be added after the BLE test works on the board.
+The build writes `firmware/build/firmware/zephyr/zephyr.hex` and `zephyr.uf2`.
+
+## Flash
+
+The XIAO ships with the Adafruit UF2 bootloader, so no debug probe is needed:
+
+1. Connect the XIAO over USB-C and double-tap its reset button. The orange LED pulses and a `XIAO-SENSE` drive mounts.
+2. Copy the image onto it: `cp firmware/build/firmware/zephyr/zephyr.uf2 /Volumes/XIAO-SENSE/`. The board reboots into the new firmware and the drive unmounts (macOS may warn that it was not ejected; that is expected).
+
+## Logs
+
+Logs go to a USB CDC serial port. On macOS: `screen /dev/cu.usbmodem* 115200` (exit with Ctrl-A, K). Messages printed before the port is opened are lost; reset the board with the port open to see startup.
+
+## Check with a phone
+
+Before involving the Edge, check the link with a BLE scanner such as nRF Connect or LightBlue: find `randoSense`, connect, subscribe to the `9c4a1001-…` characteristic and confirm 4-byte notifications arrive about 10 times a second with the sequence counting up. Disconnect and confirm the device shows up in the scan again.
