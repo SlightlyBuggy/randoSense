@@ -1,0 +1,447 @@
+#!/usr/bin/env python3
+"""Draw a roughness map from segment passes: one line per segment and direction, coloured by
+vibration RMS normalized to a reference speed.
+
+A provisional stand-in for the gold model in ``docs/DESIGN.md``: there is one setup so far, so
+the setup term is left out, and the speed exponent is fitted from the passes given. Each pass's
+median log RMS is moved to the reference speed with that exponent, and a segment's value is the
+median over its passes. Reads ``segment_passes.csv`` from each run directory and the segment
+geometry from ``network.sqlite``, and writes one self-contained HTML page. The page embeds ride
+locations, so keep it with the other generated output.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import html
+import json
+import math
+import os
+import sqlite3
+import statistics
+from array import array
+from collections import defaultdict
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from pipeline.network import EARTH_RADIUS_M, Network, polyline_lengths, step_m
+
+# DESIGN.md's reference speed for normalized roughness: 15 mph.
+REFERENCE_SPEED_M_S = 6.7056
+VALUE_COLUMN = "median_log_randoSense_vibration_rms_mg"
+# Passes that saw too little of their segment are left out.
+MIN_COVERAGE = 0.5
+MIN_MOVING_POINTS = 3
+# The exponent is fitted within locations ridden more than once (either direction) when there
+# are at least this many; otherwise it falls back to a pooled fit across all passes.
+MIN_WITHIN_GROUPS = 10
+# Class bounds in mg at the reference speed (provisional, fixed so maps stay comparable across
+# rides), and one colour per class (light → dark).
+CLASS_BREAKS_MG = (650, 800, 1000, 1300)
+CLASS_COLORS = ("#84b9f3", "#519ced", "#257de0", "#1b64be", "#0e3d7e")
+# Each direction is drawn this far to the right of the way, so both stay visible.
+DIRECTION_OFFSET_M = 4.0
+
+
+@dataclass(frozen=True)
+class SpeedFit:
+    exponent: float
+    method: str  # "within-location", "pooled", or "none"
+    pass_count: int
+    group_count: int
+
+
+def load_passes(run_directories: Sequence[Path], network_version: str) -> list[dict[str, Any]]:
+    """Usable passes from every run, as dicts with parsed numbers."""
+    passes = []
+    for run_directory in run_directories:
+        with (run_directory / "segment_passes.csv").open(newline="", encoding="utf-8") as handle:
+            for row in csv.DictReader(handle):
+                if row["network_version"] != network_version:
+                    raise ValueError(
+                        f"{run_directory} was placed on network {row['network_version']}, "
+                        f"not {network_version}; rerun pipeline.segments"
+                    )
+                if not row[VALUE_COLUMN] or not row["mean_log_speed"]:
+                    continue
+                if float(row["segment_coverage"]) < MIN_COVERAGE:
+                    continue
+                if int(row["moving_point_count"]) < MIN_MOVING_POINTS:
+                    continue
+                passes.append(
+                    {
+                        "activity_id": row["activity_id"],
+                        "segment_id": row["segment_id"],
+                        "stroke_id": int(row["stroke_id"]),
+                        "segment_index": int(row["segment_index"]),
+                        "direction": row["direction"],
+                        "start_timestamp": row["start_timestamp"],
+                        "log_speed": float(row["mean_log_speed"]),
+                        "log_value": float(row[VALUE_COLUMN]),
+                    }
+                )
+    return passes
+
+
+def _slope(points: Sequence[tuple[float, float]]) -> float | None:
+    sxx = sum(x * x for x, _ in points)
+    if sxx <= 1e-12:
+        return None
+    return sum(x * y for x, y in points) / sxx
+
+
+def fit_speed_exponent(passes: Sequence[dict[str, Any]]) -> SpeedFit:
+    """Fit ln value = location effect + exponent · ln speed.
+
+    A location is a segment regardless of direction, so out-and-back rides pair up. Comparing
+    passes at the same place keeps rough roads that happen to be ridden slowly from biasing the
+    exponent; with too few repeated locations, it falls back to one pooled regression.
+    """
+    groups: dict[tuple[int, int], list[dict[str, Any]]] = defaultdict(list)
+    for p in passes:
+        groups[(p["stroke_id"], p["segment_index"])].append(p)
+    repeated = [g for g in groups.values() if len(g) >= 2]
+    if len(repeated) >= MIN_WITHIN_GROUPS:
+        centred = []
+        for group in repeated:
+            mx = statistics.fmean(p["log_speed"] for p in group)
+            my = statistics.fmean(p["log_value"] for p in group)
+            centred.extend((p["log_speed"] - mx, p["log_value"] - my) for p in group)
+        slope = _slope(centred)
+        if slope is not None:
+            return SpeedFit(slope, "within-location", len(centred), len(repeated))
+    if len(passes) >= 2:
+        mx = statistics.fmean(p["log_speed"] for p in passes)
+        my = statistics.fmean(p["log_value"] for p in passes)
+        slope = _slope([(p["log_speed"] - mx, p["log_value"] - my) for p in passes])
+        if slope is not None:
+            return SpeedFit(slope, "pooled", len(passes), 0)
+    return SpeedFit(0.0, "none", len(passes), 0)
+
+
+def normalized_log(p: dict[str, Any], exponent: float) -> float:
+    return p["log_value"] - exponent * (p["log_speed"] - math.log(REFERENCE_SPEED_M_S))
+
+
+# --- geometry ---------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class StrokeGeometry:
+    points: list[tuple[float, float]]  # (lat, lon) along the stroke's forward direction
+    names: list[tuple[float, float, str]]  # (start m, end m, way name) in stroke order
+    segment_count: int
+
+
+def load_strokes(network_path: Path, stroke_ids: Iterable[int]) -> dict[int, StrokeGeometry]:
+    """Stroke polylines, built from their ways in stroke order."""
+    wanted = sorted(set(stroke_ids))
+    ways: dict[int, list[tuple[float, bool, float, str, array]]] = defaultdict(list)
+    counts: dict[int, int] = {}
+    connection = sqlite3.connect(f"file:{network_path}?mode=ro", uri=True)
+    try:
+        for start in range(0, len(wanted), 500):
+            chunk = wanted[start : start + 500]
+            marks = ",".join("?" * len(chunk))
+            for stroke_id, offset, reversed_, length, name, blob in connection.execute(
+                "SELECT stroke_id, stroke_offset_m, reversed, length_m, name, coords "
+                f"FROM ways WHERE stroke_id IN ({marks})",
+                chunk,
+            ):
+                coords = array("d")
+                coords.frombytes(blob)
+                ways[stroke_id].append((offset, bool(reversed_), length, name, coords))
+            counts.update(
+                connection.execute(
+                    f"SELECT stroke_id, segment_count FROM strokes WHERE stroke_id IN ({marks})",
+                    chunk,
+                )
+            )
+    finally:
+        connection.close()
+
+    strokes = {}
+    for stroke_id, members in ways.items():
+        points: list[tuple[float, float]] = []
+        names = []
+        for offset, reversed_, length, name, coords in sorted(members, key=lambda m: m[0]):
+            pairs = [(coords[i], coords[i + 1]) for i in range(0, len(coords), 2)]
+            if reversed_:
+                pairs.reverse()
+            if points and pairs and points[-1] == pairs[0]:
+                pairs = pairs[1:]
+            points.extend(pairs)
+            names.append((offset, offset + length, name))
+        strokes[stroke_id] = StrokeGeometry(points, names, counts[stroke_id])
+    return strokes
+
+
+def slice_polyline(
+    points: Sequence[tuple[float, float]], start_m: float, end_m: float
+) -> list[tuple[float, float]]:
+    """The part of a polyline between two distances along it, with interpolated ends."""
+    flat = [value for point in points for value in point]
+    lengths = polyline_lengths(flat)
+
+    def at(distance: float) -> tuple[float, float]:
+        for i in range(len(lengths) - 1):
+            if distance <= lengths[i + 1] or i == len(lengths) - 2:
+                span = lengths[i + 1] - lengths[i]
+                t = 0.0 if span == 0 else min(1.0, max(0.0, (distance - lengths[i]) / span))
+                (lat1, lon1), (lat2, lon2) = points[i], points[i + 1]
+                return lat1 + t * (lat2 - lat1), lon1 + t * (lon2 - lon1)
+        return points[-1]
+
+    inner = [p for p, d in zip(points, lengths) if start_m < d < end_m]
+    return [at(start_m), *inner, at(end_m)]
+
+
+def offset_right(points: Sequence[tuple[float, float]], metres: float) -> list[tuple[float, float]]:
+    """Shift a polyline sideways to the right of its direction of travel."""
+    shifted = []
+    for i, (lat, lon) in enumerate(points):
+        a = points[max(0, i - 1)]
+        b = points[min(len(points) - 1, i + 1)]
+        east, north = step_m(a[0], a[1], b[0], b[1])
+        length = math.hypot(east, north)
+        if length == 0:
+            shifted.append((lat, lon))
+            continue
+        right_east, right_north = north / length, -east / length
+        dlat = math.degrees(right_north * metres / EARTH_RADIUS_M)
+        dlon = math.degrees(right_east * metres / (EARTH_RADIUS_M * math.cos(math.radians(lat))))
+        shifted.append((lat + dlat, lon + dlon))
+    return shifted
+
+
+def name_at(geometry: StrokeGeometry, position_m: float) -> str:
+    for start, end, name in geometry.names:
+        if start <= position_m <= end:
+            return name
+    return ""
+
+
+# --- map data ---------------------------------------------------------------------------------
+
+
+def roughness_class(value_mg: float) -> int:
+    return sum(value_mg >= bound for bound in CLASS_BREAKS_MG)
+
+
+def build_segments(
+    passes: Sequence[dict[str, Any]], fit: SpeedFit, strokes: dict[int, StrokeGeometry]
+) -> list[dict[str, Any]]:
+    by_segment: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for p in passes:
+        by_segment[p["segment_id"]].append(p)
+    segments = []
+    for segment_id, group in by_segment.items():
+        first = group[0]
+        geometry = strokes.get(first["stroke_id"])
+        if geometry is None or len(geometry.points) < 2:
+            continue
+        total = polyline_lengths([v for point in geometry.points for v in point])[-1]
+        step = total / geometry.segment_count
+        start = first["segment_index"] * step
+        line = slice_polyline(geometry.points, start, start + step)
+        if first["direction"] == "r":
+            line.reverse()
+        line = offset_right(line, DIRECTION_OFFSET_M)
+        value = math.exp(statistics.median(normalized_log(p, fit.exponent) for p in group))
+        segments.append(
+            {
+                "id": segment_id,
+                "name": name_at(geometry, start + step / 2),
+                "value_mg": round(value),
+                "class": roughness_class(value),
+                "measured_mg": round(math.exp(statistics.median(p["log_value"] for p in group))),
+                "speed_kmh": round(math.exp(statistics.fmean(p["log_speed"] for p in group)) * 3.6, 1),
+                "passes": len(group),
+                "activities": sorted({p["activity_id"] for p in group}),
+                "first_pass": min(p["start_timestamp"] for p in group),
+                "line": [[round(lat, 6), round(lon, 6)] for lat, lon in line],
+            }
+        )
+    segments.sort(key=lambda s: s["value_mg"])
+    return segments
+
+
+def class_labels() -> list[str]:
+    bounds = ("",) + tuple(f"{b:,}" for b in CLASS_BREAKS_MG) + ("",)
+    labels = []
+    for i in range(len(CLASS_COLORS)):
+        low, high = bounds[i], bounds[i + 1]
+        labels.append(f"< {high}" if not low else f"≥ {low}" if not high else f"{low}–{high}")
+    return labels
+
+
+# --- page -------------------------------------------------------------------------------------
+
+PAGE = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>__TITLE__</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+  integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="">
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+  integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+<style>
+  html, body { margin: 0; height: 100%; font: 14px/1.4 system-ui, sans-serif; color: #1f1f1f; }
+  body { display: flex; }
+  #map { flex: 1; }
+  aside { width: 300px; overflow-y: auto; padding: 16px; box-sizing: border-box;
+          border-right: 1px solid #e3e3e3; background: #fff; }
+  h1 { font-size: 16px; margin: 0 0 4px; }
+  .sub { color: #5c5c5c; font-size: 12px; margin: 0 0 12px; }
+  .legend { margin: 12px 0 16px; }
+  .legend div { display: flex; align-items: center; gap: 8px; margin: 3px 0; }
+  .swatch { width: 28px; height: 6px; border-radius: 3px; }
+  h2 { font-size: 13px; margin: 16px 0 6px; }
+  ol { padding-left: 20px; margin: 0; }
+  li { margin: 2px 0; cursor: pointer; }
+  li:hover { text-decoration: underline; }
+  .num { font-variant-numeric: tabular-nums; }
+  .muted { color: #5c5c5c; }
+  .leaflet-tooltip { font: 12px/1.4 system-ui, sans-serif; }
+</style>
+</head>
+<body>
+<aside>
+  <h1>Road roughness</h1>
+  <p class="sub">Vibration RMS (mg) normalized to __REF__. Each direction is drawn on its
+  right-hand side. __SUMMARY__</p>
+  <div class="legend" id="legend"></div>
+  <h2>Roughest segments</h2>
+  <ol id="roughest"></ol>
+</aside>
+<div id="map"></div>
+<script>
+const DATA = __DATA__;
+const map = L.map("map", { preferCanvas: true });
+L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}", {
+  maxNativeZoom: 16, maxZoom: 19,
+  attribution: "Basemap &copy; Esri, HERE, Garmin, &copy; OpenStreetMap contributors · Segments from OpenStreetMap"
+}).addTo(map);
+
+const legend = document.getElementById("legend");
+DATA.classes.forEach((c, i) => {
+  const row = document.createElement("div");
+  row.innerHTML = `<span class="swatch" style="background:${c.color}"></span><span class="num">${c.label} mg</span>`;
+  legend.appendChild(row);
+});
+
+const esc = s => String(s).replace(/[&<>"]/g, ch => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[ch]);
+const describe = s => `<b>${esc(s.name || "Unnamed way")}</b><br>`
+  + `<span class="num">${s.value_mg.toLocaleString()} mg</span> at ${DATA.reference}<br>`
+  + `<span class="muted">measured ${s.measured_mg.toLocaleString()} mg at ${s.speed_kmh} km/h · `
+  + `${s.passes} pass${s.passes === 1 ? "" : "es"}<br>${esc(s.id)} · ${s.first_pass.replace("T", " ").replace("Z", " UTC")}</span>`;
+
+const layers = {};
+for (const s of DATA.segments) {
+  const style = { color: DATA.classes[s.class].color, weight: 4, opacity: 0.95, lineCap: "round" };
+  const line = L.polyline(s.line, style).addTo(map);
+  line.bindTooltip(describe(s), { sticky: true });
+  line.on("mouseover", () => line.setStyle({ weight: 8 }));
+  line.on("mouseout", () => line.setStyle({ weight: 4 }));
+  layers[s.id] = line;
+}
+const all = L.featureGroup(Object.values(layers));
+if (DATA.segments.length) map.fitBounds(all.getBounds(), { padding: [20, 20] });
+
+const list = document.getElementById("roughest");
+for (const s of DATA.segments.slice(-15).reverse()) {
+  const li = document.createElement("li");
+  li.innerHTML = `<span class="num">${s.value_mg.toLocaleString()} mg</span> <span class="muted">${esc(s.name || s.id)}</span>`;
+  li.onclick = () => { map.fitBounds(layers[s.id].getBounds(), { maxZoom: 18 }); layers[s.id].openTooltip(); };
+  list.appendChild(li);
+}
+</script>
+</body>
+</html>
+"""
+
+
+def render_page(segments: list[dict[str, Any]], fit: SpeedFit, activity_ids: Sequence[str]) -> str:
+    reference = f"{REFERENCE_SPEED_M_S * 3.6:.0f} km/h (15 mph)"
+    if fit.method == "none":
+        fit_text = "Speed not corrected (too few passes)."
+    else:
+        basis = (
+            f"{fit.group_count} locations ridden more than once"
+            if fit.method == "within-location"
+            else f"{fit.pass_count} passes, pooled"
+        )
+        fit_text = f"Speed exponent {fit.exponent:.2f} ({basis})."
+    summary = (
+        f"{len(segments)} segments from {len(activity_ids)} "
+        f"activit{'y' if len(activity_ids) == 1 else 'ies'}. {fit_text}"
+    )
+    data = {
+        "reference": reference,
+        "classes": [{"color": c, "label": l} for c, l in zip(CLASS_COLORS, class_labels())],
+        "segments": segments,
+    }
+    payload = json.dumps(data, separators=(",", ":")).replace("</", "<\\/")
+    return (
+        PAGE.replace("__TITLE__", "Road roughness")
+        .replace("__REF__", html.escape(reference))
+        .replace("__SUMMARY__", html.escape(summary))
+        .replace("__DATA__", payload)
+    )
+
+
+def build_map(network_path: Path, run_directories: Sequence[Path], output: Path) -> dict[str, Any]:
+    network = Network(network_path)
+    try:
+        version = network.version
+    finally:
+        network.close()
+    passes = load_passes(run_directories, version)
+    fit = fit_speed_exponent(passes)
+    strokes = load_strokes(network_path, (p["stroke_id"] for p in passes))
+    segments = build_segments(passes, fit, strokes)
+    activity_ids = sorted({p["activity_id"] for p in passes})
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(render_page(segments, fit, activity_ids), encoding="utf-8")
+    return {
+        "network_version": version,
+        "pass_count": len(passes),
+        "segment_count": len(segments),
+        "activity_ids": activity_ids,
+        "speed_exponent": fit.exponent,
+        "speed_fit": fit.method,
+    }
+
+
+def main(argv: Iterable[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("run_directories", type=Path, nargs="+", help="run directories with segment passes")
+    parser.add_argument(
+        "--network",
+        type=Path,
+        default=Path(os.environ["RANDOSENSE_NETWORK"]) if os.environ.get("RANDOSENSE_NETWORK") else None,
+        help="network.sqlite (default: $RANDOSENSE_NETWORK, or the only one under pipeline/output/network)",
+    )
+    parser.add_argument("-o", "--output", type=Path, default=Path("pipeline/output/heatmap.html"))
+    args = parser.parse_args(argv)
+    from pipeline.ingest import find_network
+
+    try:
+        network_path = args.network or find_network(Path("pipeline/output/network"))
+        summary = build_map(network_path, args.run_directories, args.output)
+    except (OSError, ValueError, KeyError) as error:
+        parser.error(str(error))
+    print(
+        f"{args.output}: {summary['segment_count']} segments from {summary['pass_count']} passes, "
+        f"speed exponent {summary['speed_exponent']:.2f} ({summary['speed_fit']})"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -58,6 +58,16 @@ python -m pipeline.ingest ciq/BikeSensor/fit/*.fit
 
 Garmin's `<number>_ACTIVITY.fit` names give the activity ID `<number>`. The network defaults to the only one under `pipeline/output/network/` (or `--network` / `$RANDOSENSE_NETWORK`). Each activity is independent: failures are reported, the rest still run, and the exit code is 1 if any failed. Code changes are not detected; use `--force` to rerun every step. `--activity-id` and `--packets-csv` work with a single FIT file.
 
+## Roughness map
+
+`pipeline/heatmap.py` draws one HTML map from the segment passes of one or more runs (all on the same network version):
+
+```sh
+python -m pipeline.heatmap pipeline/output/<activity-id>-<hash> ... -o pipeline/output/heatmap.html
+```
+
+Each segment is drawn per direction, offset to the right of travel, and coloured by vibration RMS normalized to 15 mph (24 km/h). This is a provisional stand-in for the gold model in `docs/DESIGN.md`: there is only one setup so far, and the speed exponent is fitted from the given passes. It compares passes at the same location (either direction) when at least 10 locations were ridden more than once, and otherwise uses a pooled fit. A segment's value is the median over its passes; passes covering under half the segment or with fewer than 3 moving points are left out. The colour classes are fixed in mg so maps stay comparable across rides. The page loads Leaflet and an Esri basemap from the web and embeds ride locations, so it stays under `pipeline/output/`.
+
 ## Tests
 
 ```sh

@@ -1,0 +1,155 @@
+from __future__ import annotations
+
+import csv
+import json
+import math
+import re
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from pipeline.heatmap import (  # noqa: E402
+    REFERENCE_SPEED_M_S,
+    build_map,
+    fit_speed_exponent,
+    offset_right,
+    roughness_class,
+    slice_polyline,
+)
+from pipeline.network import Network, build_network  # noqa: E402
+from pipeline.segments import PASS_COLUMNS  # noqa: E402
+from pipeline.tests.test_network import DEG_M, osm_xml  # noqa: E402
+
+
+def make_pass(stroke: int, index: int, direction: str, speed: float, value_mg: float) -> dict:
+    return {
+        "activity_id": "ride",
+        "segment_id": f"{stroke}:{index}:{direction}",
+        "stroke_id": stroke,
+        "segment_index": index,
+        "direction": direction,
+        "start_timestamp": "2026-12-10T20:00:00Z",
+        "log_speed": math.log(speed),
+        "log_value": math.log(value_mg),
+    }
+
+
+class SpeedFitTests(unittest.TestCase):
+    def test_within_location_fit_ignores_rough_slow_confounding(self) -> None:
+        # Each location's roughness differs, and rougher places are ridden slower; within a
+        # location the value follows speed^0.7. A pooled fit would be pulled well below 0.7.
+        passes = []
+        for i in range(12):
+            roughness = 300 * (1 + i)
+            base_speed = 8.0 - 0.4 * i
+            for direction, factor in (("f", 1.0), ("r", 1.3)):
+                speed = base_speed * factor
+                passes.append(make_pass(10, i, direction, speed, roughness * speed**0.7))
+        fit = fit_speed_exponent(passes)
+        self.assertEqual(fit.method, "within-location")
+        self.assertEqual(fit.group_count, 12)
+        self.assertAlmostEqual(fit.exponent, 0.7, places=6)
+
+    def test_falls_back_to_pooled_without_repeats(self) -> None:
+        passes = [make_pass(10, i, "f", 4.0 + i, 100 * (4.0 + i) ** 0.5) for i in range(5)]
+        fit = fit_speed_exponent(passes)
+        self.assertEqual(fit.method, "pooled")
+        self.assertAlmostEqual(fit.exponent, 0.5, places=6)
+
+    def test_no_fit_from_a_single_pass(self) -> None:
+        fit = fit_speed_exponent([make_pass(10, 0, "f", 5.0, 500)])
+        self.assertEqual((fit.method, fit.exponent), ("none", 0.0))
+
+
+class GeometryTests(unittest.TestCase):
+    def test_slice_interpolates_ends_and_keeps_inner_vertices(self) -> None:
+        points = [(0.0, 0.0), (0.0, 100 / DEG_M), (0.0, 200 / DEG_M)]
+        sliced = slice_polyline(points, 50, 150)
+        self.assertEqual(len(sliced), 3)
+        self.assertAlmostEqual(sliced[0][1] * DEG_M, 50, places=3)
+        self.assertEqual(sliced[1], points[1])
+        self.assertAlmostEqual(sliced[2][1] * DEG_M, 150, places=3)
+
+    def test_offset_moves_to_the_right_of_travel(self) -> None:
+        east = [(0.0, 0.0), (0.0, 100 / DEG_M)]
+        self.assertLess(offset_right(east, 4.0)[0][0] * DEG_M, -3.9)  # eastbound: right is south
+        west = list(reversed(east))
+        self.assertGreater(offset_right(west, 4.0)[0][0] * DEG_M, 3.9)
+
+    def test_classes_follow_breaks(self) -> None:
+        self.assertEqual([roughness_class(v) for v in (100, 650, 999, 1300, 5000)], [0, 1, 2, 4, 4])
+
+
+class BuildMapTests(unittest.TestCase):
+    def test_writes_page_with_normalized_segments(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            osm_path = root / "test.osm"
+            osm_path.write_text(osm_xml(), encoding="utf-8")
+            network_path = build_network(osm_path, root / "network")
+            network = Network(network_path)
+            version = network.version
+            network.close()
+
+            run = root / "run"
+            run.mkdir()
+            base = dict.fromkeys(PASS_COLUMNS, "")
+            rows = []
+            # Stroke 10 has 4 segments. Ridden at the reference speed, so values are unchanged.
+            for index, direction, value in ((0, "f", 600), (0, "r", 900), (1, "f", 2000)):
+                row = dict(base)
+                row.update(
+                    network_version=version, activity_id="ride", segment_id=f"10:{index}:{direction}",
+                    stroke_id=10, segment_index=index, direction=direction,
+                    start_timestamp="2026-12-10T20:00:00Z", moving_point_count=8,
+                    segment_coverage=0.9, mean_log_speed=math.log(REFERENCE_SPEED_M_S),
+                    median_log_randoSense_vibration_rms_mg=math.log(value),
+                )
+                rows.append(row)
+            short = dict(rows[0], segment_id="10:2:f", segment_index=2, segment_coverage=0.2)
+            rows.append(short)  # too little coverage: left out
+            with (run / "segment_passes.csv").open("w", newline="", encoding="utf-8") as out:
+                writer = csv.DictWriter(out, fieldnames=PASS_COLUMNS)
+                writer.writeheader()
+                writer.writerows(rows)
+
+            output = root / "map.html"
+            summary = build_map(network_path, [run], output)
+            self.assertEqual(summary["segment_count"], 3)
+            page = output.read_text(encoding="utf-8")
+            data = json.loads(re.search(r"const DATA = (.*);\n", page).group(1))
+            by_id = {s["id"]: s for s in data["segments"]}
+            self.assertEqual(set(by_id), {"10:0:f", "10:0:r", "10:1:f"})
+            self.assertEqual(by_id["10:1:f"]["value_mg"], 2000)
+            self.assertEqual(by_id["10:0:f"]["name"], "Trail")
+            # Forward is drawn south of the eastbound way, reverse north of it.
+            self.assertLess(by_id["10:0:f"]["line"][0][0], 0)
+            self.assertGreater(by_id["10:0:r"]["line"][0][0], 0)
+            # Segment 0 spans ~0-69.5 m east.
+            lons_m = [lon * DEG_M for _, lon in by_id["10:0:f"]["line"]]
+            self.assertAlmostEqual(min(lons_m), 0, delta=0.5)
+            self.assertAlmostEqual(max(lons_m), 69.5, delta=1.0)
+
+    def test_rejects_passes_from_another_network_version(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            osm_path = root / "test.osm"
+            osm_path.write_text(osm_xml(), encoding="utf-8")
+            network_path = build_network(osm_path, root / "network")
+            run = root / "run"
+            run.mkdir()
+            row = dict.fromkeys(PASS_COLUMNS, "")
+            row.update(network_version="other", segment_id="10:0:f")
+            with (run / "segment_passes.csv").open("w", newline="", encoding="utf-8") as out:
+                writer = csv.DictWriter(out, fieldnames=PASS_COLUMNS)
+                writer.writeheader()
+                writer.writerow(row)
+            with self.assertRaisesRegex(ValueError, "network other"):
+                build_map(network_path, [run], root / "map.html")
+
+
+if __name__ == "__main__":
+    unittest.main()

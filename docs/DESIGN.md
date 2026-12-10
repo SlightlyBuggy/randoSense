@@ -160,6 +160,7 @@ ln RMS_i = r_s + k_b + α · ln v_i + e_i
 - **Spot detection (later):** flag individual 1 Hz samples well above their segment's typical level (e.g. a robust z-score against the segment's normalized roughness at that speed), and place each at its matched point from `matched_records.csv` rather than at segment grain. Cluster flags that recur at the same place across rides to find persistent features such as rough road crossings, broken joints, or bridge decks; show them as point markers on the heat map.
 
 - **Heat map:** PostGIS → vector tiles (Martin or pg_tileserv) → MapLibre page; color = roughness, opacity = confidence
+  - Prototype now: `pipeline/heatmap.py` writes a static Leaflet page from local segment passes, with a provisional speed-only normalization (no setup term yet). It is the stand-in until the gold model and PostGIS exist.
 - **Energy model:** `Crr_eff = Crr_smooth + c · normalized_roughness`; calibrate `c` with virtual-elevation (Chung) estimates where power data exists
 - **Wind direction optimizer:** Open-Meteo hourly forecast + power model, simulate both loop directions with time-dependent wind; calibrate forecast 10 m wind to measured riding-height wind
 
