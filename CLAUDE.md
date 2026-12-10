@@ -17,20 +17,20 @@ There are three components: `firmware/` (Zephyr/NCS C), `ciq/<FieldName>/` (Monk
 
 ## Cross-cutting rules
 
-- Synthetic readings (the current firmware cycles 50–275 mg) must stay clearly marked as test data, separate from real IMU measurements.
+- Synthetic readings must stay clearly marked as test data, separate from real IMU measurements. Earlier firmware sent synthetic values cycling 50–275 mg in the same `randoSense_vibration_rms_mg` field, so FIT files recorded with it look like real data; do not treat them as measurements.
 - FIT developer fields use real units. They are recorded at FIT record cadence (about 1 s, or Smart Recording intervals), not at the sensor's notification rate. Never imply that every notification is stored.
 
 ## Firmware (`firmware/`)
 
-- Target: `xiao_ble/nrf52840`, nRF Connect SDK v3.4.3 / Zephyr. DESIGN.md lists Arduino + Bluefruit as the eventual target, but **do not switch toolchains** unless explicitly asked, and keep the docs in sync if you do.
+- Target: `xiao_ble/nrf52840/sense` (the Sense variant brings up the LSM6DS3TR-C and its power regulator), nRF Connect SDK v3.4.3 / Zephyr. DESIGN.md lists Arduino + Bluefruit as the eventual target, but **do not switch toolchains** unless explicitly asked, and keep the docs in sync if you do.
 - Build from the repo root:
   ```sh
   NCS_DIR=/opt/nordic/ncs/v3.4.3
   nrfutil toolchain-manager launch --ncs-version v3.4.3 --chdir "$NCS_DIR" -- \
-    west build -b xiao_ble/nrf52840 -d "$PWD/firmware/build" "$PWD/firmware"
+    west build -b xiao_ble/nrf52840/sense -d "$PWD/firmware/build" "$PWD/firmware"
   ```
   Output: `firmware/build/firmware/zephyr/zephyr.hex`.
-- The XIAO is the BLE peripheral. Do RMS and band processing on-device. Never stream raw IMU buffers. The IMU is the onboard LSM6DS3TR-C. Advertising must restart after a disconnect.
+- The XIAO is the BLE peripheral. Do RMS and band processing on-device (`src/vibration.c`, plain C with host tests in `firmware/tests/`; the build command is in the test file header). Never stream raw IMU buffers. The IMU is the onboard LSM6DS3TR-C. Advertising must restart after a disconnect.
 
 ## Connect IQ (`ciq/BikeSensor/`)
 

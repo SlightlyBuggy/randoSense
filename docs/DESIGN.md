@@ -31,8 +31,8 @@ The repository currently contains a BLE smoke-test prototype, not the complete d
 
 - The firmware uses Zephyr / nRF Connect SDK 3.4.3; Arduino with the Seeed nRF52 core and Adafruit Bluefruit remains the design target.
 - The firmware advertises as `randoSense`, with service UUID `9c4a1000-7b6d-4ec1-9e21-2fb762a80000` and notify characteristic UUID `9c4a1001-7b6d-4ec1-9e21-2fb762a80000`. Packet v1's target name is `RideSensor`; its service and characteristic UUIDs remain TBD.
-- The prototype sends one synthetic RMS value in a four-byte notification at 10 Hz. It does not sample the IMU and does not implement the versioned vibration-band / optional-wind packet. See `docs/packet-spec.md` for the exact prototype-to-target differences and target packet contract.
-- The current CIQ field displays and records the synthetic RMS in mg. The target design records packet values in real units at FIT record cadence; sensor notifications are not all guaranteed to become FIT samples.
+- The prototype sends one measured RMS value (all axes, 2 Hz high-pass, 1 s sliding window from the IMU at 833 Hz) in a four-byte notification at about 10 Hz. It does not implement the versioned vibration-band / optional-wind packet. See `docs/packet-spec.md` for the exact prototype-to-target differences and target packet contract.
+- The current CIQ field displays and records that RMS in mg (FIT files recorded with the earlier synthetic firmware are test data only). The target design records packet values in real units at FIT record cadence; sensor notifications are not all guaranteed to become FIT samples.
 
 ## Repo layout
 

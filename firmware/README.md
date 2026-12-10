@@ -1,8 +1,8 @@
 # Sensor firmware
 
-This is an nRF Connect SDK / Zephyr BLE peripheral for the Seeed XIAO nRF52840 Sense (`xiao_ble/nrf52840`).
+This is an nRF Connect SDK / Zephyr BLE peripheral for the Seeed XIAO nRF52840 Sense (`xiao_ble/nrf52840/sense`).
 
-The first milestone sends synthetic vibration readings so the BLE link can be tested before using the board's LSM6DS3TR-C IMU. The Garmin Edge is the BLE central.
+It samples the onboard LSM6DS3TR-C accelerometer and sends vibration RMS over BLE using the prototype 4-byte format below (not yet Packet v1). The Garmin Edge is the BLE central.
 
 ## GATT test protocol
 
@@ -11,7 +11,20 @@ The first milestone sends synthetic vibration readings so the BLE link can be te
 - Vibration notification characteristic UUID: `9c4a1001-7b6d-4ec1-9e21-2fb762a80000`
 - Notifications are sent at 10 Hz after a client enables notifications.
 - Payload is four bytes, little-endian: `uint16 sequence` followed by `uint16 vibration_rms_mg`.
-- The synthetic RMS value cycles from 50 to 275 mg. It is test data, not a sensor measurement.
+- The value is measured, not synthetic (earlier firmware cycled synthetic 50–275 mg values; FIT files recorded with it are test data only).
+
+## Vibration measurement (provisional)
+
+- Accelerometer at 833 Hz nominal, ±16 g, read on its data-ready interrupt. The IMU's own oscillator sets the real rate; one board measured 875 Hz, so windows are about 5% shorter than nominal.
+- The IMU driver starts from `main()` (deferred in `boards/xiao_ble_nrf52840_sense.overlay`) once the IMU answers on I2C: the board's power rail waits only 3 ms after switching it on, which is too short for the IMU to boot.
+- Each axis is high-passed at 2 Hz (first order) to remove gravity and tilt; the value is the RMS of the magnitude of the remaining acceleration, covering roughly 2–400 Hz on all axes.
+- RMS covers a sliding 1 s window (10 × 83 samples) and a notification is sent each time it advances, about every 100 ms. The Edge keeps the latest value at each FIT record.
+- At rest the reading is the sensor noise floor, a few mg.
+- Every 10 s the log reports the measured sample rate, I2C read errors and the latest RMS.
+
+Band splitting (`vib_rms_low` / `vib_rms_high`) and the vertical weighting in `docs/DESIGN.md` arrive with Packet v1.
+
+The filter in `src/vibration.c` has no Zephyr dependencies and is tested on the host; the build command is at the top of `tests/test_vibration.c`.
 
 The Garmin Connect IQ SDK's `samples/NordicThingy52` is a reference for the Edge-side central workflow (scan, pair, discover a GATT profile, subscribe to notifications). It targets Thingy:52 environmental characteristics; this firmware uses a separate vibration service.
 
@@ -23,7 +36,7 @@ This setup uses nRF Connect SDK v3.4.3. From the repository root, launch `west` 
 NCS_DIR=/opt/nordic/ncs/v3.4.3
 nrfutil toolchain-manager launch --ncs-version v3.4.3 \
   --chdir "$NCS_DIR" -- \
-  west build -b xiao_ble/nrf52840 \
+  west build -b xiao_ble/nrf52840/sense \
   -d "$PWD/firmware/build" "$PWD/firmware"
 ```
 

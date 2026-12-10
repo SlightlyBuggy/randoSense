@@ -25,7 +25,7 @@ These are the identifiers currently compiled into `firmware/src/main.c` and `ciq
 | Properties | NOTIFY | READ, NOTIFY |
 | Notify rate | 10 Hz | 1 Hz |
 | Payload | 4 bytes: `uint16` sequence + `uint16` single-band RMS in mg | 11-byte versioned packet below |
-| Measurement source | Synthetic cycling test values; IMU not sampled | IMU vibration bands; optional wind fields |
+| Measurement source | Single-band IMU vibration RMS (2 Hz high-pass, all axes, 1 s window) | IMU vibration bands; optional wind fields |
 
 The current prototype sequence is 16-bit and wraps at 65535; Packet v1 uses an 8-bit sequence. The prototype has no version byte, band separation, wind fields, or flags.
 
