@@ -49,6 +49,15 @@ The XIAO ships with the Adafruit UF2 bootloader, so no debug probe is needed:
 1. Connect the XIAO over USB-C and double-tap its reset button. The orange LED pulses and a `XIAO-SENSE` drive mounts.
 2. Copy the image onto it: `cp firmware/build/firmware/zephyr/zephyr.uf2 /Volumes/XIAO-SENSE/`. The board reboots into the new firmware and the drive unmounts (macOS may warn that it was not ejected; that is expected).
 
+## Status LED
+
+| Pattern | Meaning |
+|---|---|
+| White for 0.3 s at power-on | Booting |
+| Blue flash every 1 s | Advertising, waiting for the Edge (also while connected but not yet subscribed) |
+| Green flash every 2 s | Connected and streaming |
+| Red fast blink | Error: the IMU or Bluetooth failed to start, see the logs |
+
 ## Logs
 
 Logs go to a USB CDC serial port. On macOS: `screen /dev/cu.usbmodem* 115200` (exit with Ctrl-A, K). Messages printed before the port is opened are lost; reset the board with the port open to see startup.

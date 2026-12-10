@@ -18,6 +18,7 @@
 #include <zephyr/sys/byteorder.h>
 #include <zephyr/sys/util.h>
 
+#include "status_led.h"
 #include "vibration.h"
 
 LOG_MODULE_REGISTER(rando_sense, LOG_LEVEL_INF);
@@ -79,9 +80,11 @@ static void notification_ccc_changed(const struct bt_gatt_attr *attr, uint16_t v
 	if ((value & BT_GATT_CCC_NOTIFY) != 0U) {
 		LOG_INF("Notifications enabled");
 		atomic_set(&notifications_enabled, 1);
+		status_led_set(STATUS_LED_STREAMING);
 	} else {
 		LOG_INF("Notifications disabled");
 		atomic_clear(&notifications_enabled);
+		status_led_set(STATUS_LED_ADVERTISING);
 		(void)k_work_cancel(&notification_work);
 	}
 }
@@ -243,6 +246,7 @@ static void disconnected(struct bt_conn *conn, uint8_t reason)
 
 	LOG_INF("Disconnected (reason 0x%02x)", reason);
 	atomic_clear(&notifications_enabled);
+	status_led_set(STATUS_LED_ADVERTISING);
 	(void)k_work_cancel(&notification_work);
 }
 
@@ -257,6 +261,7 @@ static void recycled(void)
 
 	if (err != 0 && err != -EALREADY) {
 		LOG_ERR("Failed to restart advertising after disconnect (%d)", err);
+		status_led_set(STATUS_LED_ERROR);
 		return;
 	}
 	LOG_INF("Advertising restarted");
@@ -270,11 +275,18 @@ BT_CONN_CB_DEFINE(rando_sense_connection_callbacks) = {
 
 int main(void)
 {
-	int err = start_accelerometer();
+	int err = status_led_init();
 
+	if (err != 0) {
+		/* Not fatal: the sensor works without its status LED. */
+		LOG_WRN("Status LED init failed (%d)", err);
+	}
+
+	err = start_accelerometer();
 	if (err != 0) {
 		/* Do not advertise without a sensor: there is nothing real to send. */
 		LOG_ERR("Accelerometer start failed (%d)", err);
+		status_led_set(STATUS_LED_ERROR);
 		return err;
 	}
 	k_work_schedule(&stats_work, STATS_INTERVAL);
@@ -283,14 +295,17 @@ int main(void)
 
 	if (err != 0) {
 		LOG_ERR("Bluetooth initialization failed (%d)", err);
+		status_led_set(STATUS_LED_ERROR);
 		return err;
 	}
 
 	err = start_advertising();
 	if (err != 0) {
 		LOG_ERR("Failed to start advertising (%d)", err);
+		status_led_set(STATUS_LED_ERROR);
 		return err;
 	}
+	status_led_set(STATUS_LED_ADVERTISING);
 
 	LOG_INF("Advertising randoSense vibration service");
 	return 0;
