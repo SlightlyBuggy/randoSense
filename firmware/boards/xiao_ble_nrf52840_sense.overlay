@@ -1,7 +1,0 @@
-/*
- * Start the IMU from main() instead of at boot, so startup can check its
- * power rail and recover the I2C bus before the driver touches it.
- */
-&lsm6ds3tr_c {
-	zephyr,deferred-init;
-};

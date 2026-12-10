@@ -15,12 +15,13 @@ It samples the onboard LSM6DS3TR-C accelerometer and sends vibration RMS over BL
 
 ## Vibration measurement (provisional)
 
-- Accelerometer at 833 Hz nominal, ±16 g, read on its data-ready interrupt. The IMU's own oscillator sets the real rate; one board measured 875 Hz, so windows are about 5% shorter than nominal.
-- The IMU driver starts from `main()` (deferred in `boards/xiao_ble_nrf52840_sense.overlay`) once the IMU answers on I2C: the board's power rail waits only 3 ms after switching it on, which is too short for the IMU to boot.
+- Accelerometer at 833 Hz nominal, ±16 g. The IMU's own oscillator sets the real rate; one board measured 875 Hz, so windows are about 5% shorter than nominal.
+- `src/imu.c` drives the IMU directly over I2C (Zephyr's `lsm6dsl` driver keeps the FIFO in bypass). Samples collect in the IMU's FIFO and INT1 fires every 83 samples (~100 ms); one I2C burst then reads the batch, so the CPU wakes about 10 times a second instead of once per sample. Reads check the FIFO's axis pattern so X/Y/Z stay aligned, and a 250 ms poll covers a missed interrupt.
+- Startup waits for the IMU to answer on I2C: the board's power rail waits only 3 ms after switching it on, which is too short for the IMU to boot.
 - Each axis is high-passed at 2 Hz (first order) to remove gravity and tilt; the value is the RMS of the magnitude of the remaining acceleration, covering roughly 2–400 Hz on all axes.
 - RMS covers a sliding 1 s window (10 × 83 samples) and a notification is sent each time it advances, about every 100 ms. The Edge keeps the latest value at each FIT record.
 - At rest the reading is the sensor noise floor, a few mg.
-- Every 10 s the log reports the measured sample rate, I2C read errors and the latest RMS.
+- Every 10 s the log reports the measured sample rate, IMU wake-ups per second, I2C read errors, FIFO overruns, the mean raw acceleration magnitude (about 1000 mg at rest in any orientation: a check of the scaling) and the latest RMS.
 
 Band splitting (`vib_rms_low` / `vib_rms_high`) and the vertical weighting in `docs/DESIGN.md` arrive with Packet v1.
 
