@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from pipeline.process_activity import (  # noqa: E402
     decode_packet,
+    fit_packet_columns,
     fit_semicircles_to_degrees,
     load_packet_samples,
     normalized_fit_record,
@@ -41,6 +42,8 @@ class PacketDecoderTests(unittest.TestCase):
                         float(vector["vib_rms_high_g"]),
                     )
                     self.assertEqual(packet.imu_ok, vector["imu_ok"] == "True")
+                    self.assertEqual(packet.imu_clipped, vector["imu_clipped"] == "True")
+                    self.assertAlmostEqual(packet.peak_accel_g, float(vector["peak_accel_g"]))
 
                     for attr, key in (
                         ("wind_apparent_speed_m_s", "wind_app_speed_m_s"),
@@ -54,16 +57,23 @@ class PacketDecoderTests(unittest.TestCase):
                             self.assertIsNone(actual)
 
     def test_rejects_bad_packet_size(self) -> None:
-        with self.assertRaisesRegex(ValueError, "must be 11 bytes"):
+        with self.assertRaisesRegex(ValueError, "must be 12 bytes"):
             decode_packet("01 02")
 
     def test_rejects_unknown_version(self) -> None:
         with self.assertRaisesRegex(ValueError, "unsupported packet version"):
-            decode_packet("02 2A 2C 03 AA 05 00 00 00 00 02")
+            decode_packet("02 2A 2C 03 AA 05 00 00 00 00 02 23")
 
     def test_rejects_reserved_flags(self) -> None:
         with self.assertRaisesRegex(ValueError, "reserved flag bits"):
-            decode_packet("01 2A 2C 03 AA 05 00 00 00 00 06")
+            decode_packet("01 2A 2C 03 AA 05 00 00 00 00 0A 23")
+
+    def test_imu_not_ok_leaves_measurements_missing(self) -> None:
+        packet = decode_packet("01 2A 2C 03 AA 05 00 00 00 00 00 23")
+        self.assertFalse(packet.imu_ok)
+        self.assertIsNone(packet.vibration_rms_low_g)
+        self.assertIsNone(packet.vibration_rms_high_g)
+        self.assertIsNone(packet.peak_accel_g)
 
 
 class FitNormalizationTests(unittest.TestCase):
@@ -89,9 +99,38 @@ class FitNormalizationTests(unittest.TestCase):
         self.assertEqual(row["speed_m_s"], 4.0)
         self.assertEqual(row["randoSense_vibration_rms_mg"], 120.0)
 
-        packet = decode_packet("01 2A 2C 03 AA 05 00 00 00 00 02")
+        packet = decode_packet("01 2A 2C 03 AA 05 00 00 00 00 02 23")
         self.assertEqual(packet_columns(packet)["vib_rms_low_g"], 0.812)
         self.assertIsNone(packet_columns(packet)["wind_app_speed_m_s"])
+
+    def test_reads_packet_v1_fields_recorded_in_the_fit(self) -> None:
+        recorded = fit_packet_columns(
+            {
+                "randoSense_vib_rms_low_mg": 812,
+                "randoSense_vib_rms_high_mg": 1450,
+                "randoSense_peak_accel_mg": 16000,
+                "randoSense_imu_clipped": 1,
+                "randoSense_packet_seq": 42,
+            }
+        )
+        self.assertEqual(recorded["vib_rms_low_g"], 0.812)
+        self.assertEqual(recorded["vib_rms_high_g"], 1.45)
+        self.assertEqual(recorded["peak_accel_g"], 16.0)
+        self.assertIs(recorded["imu_clipped"], True)
+        self.assertEqual(recorded["packet_seq"], 42)
+
+        # FIT invalid values decode as None: no current packet.
+        missing = fit_packet_columns(
+            dict.fromkeys(
+                ("randoSense_vib_rms_low_mg", "randoSense_vib_rms_high_mg",
+                 "randoSense_peak_accel_mg", "randoSense_imu_clipped", "randoSense_packet_seq")
+            )
+        )
+        self.assertIsNone(missing["vib_rms_low_g"])
+        self.assertIsNone(missing["imu_clipped"])
+
+        # Rides from before Packet v1 have none of the fields.
+        self.assertIsNone(fit_packet_columns({"randoSense_vibration_rms_mg": 120.0}))
 
     def test_none_coordinates_remain_missing(self) -> None:
         self.assertIsNone(fit_semicircles_to_degrees(None))
@@ -101,8 +140,8 @@ class FitNormalizationTests(unittest.TestCase):
             packet_csv = Path(temp_dir) / "packets.csv"
             packet_csv.write_text(
                 "timestamp,packet_hex\n"
-                "2025-01-01T00:00:00Z,01 2A 2C 03 AA 05 00 00 00 00 02\n"
-                "2025-01-01T00:00:00Z,01 FF 78 00 31 01 7B 02 AB 09 03\n",
+                "2025-01-01T00:00:00Z,01 2A 2C 03 AA 05 00 00 00 00 02 23\n"
+                "2025-01-01T00:00:00Z,01 FF 78 00 31 01 7B 02 AB 09 03 0A\n",
                 encoding="utf-8",
             )
             with self.assertRaisesRegex(ValueError, "duplicate timestamp"):
@@ -144,7 +183,7 @@ class FitNormalizationTests(unittest.TestCase):
             packet_csv = temp_path / "packets.csv"
             packet_csv.write_text(
                 "timestamp,packet_hex\n"
-                "2025-01-01T00:00:00Z,01 2A 2C 03 AA 05 00 00 00 00 02\n",
+                "2025-01-01T00:00:00Z,01 2A 2C 03 AA 05 00 00 00 00 02 23\n",
                 encoding="utf-8",
             )
 
@@ -175,7 +214,7 @@ class FitNormalizationTests(unittest.TestCase):
 
             packet_csv.write_text(
                 "timestamp,packet_hex\n"
-                "2025-01-01T00:00:00Z,01 FF 78 00 31 01 7B 02 AB 09 03\n",
+                "2025-01-01T00:00:00Z,01 FF 78 00 31 01 7B 02 AB 09 03 0A\n",
                 encoding="utf-8",
             )
             with (

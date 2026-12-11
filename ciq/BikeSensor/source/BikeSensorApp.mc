@@ -26,11 +26,11 @@ class BikeSensorApp extends Application.AppBase {
         }
     }
 
-    public function getVibrationRmsMg() as Numeric? {
+    public function getReading() as SensorReading? {
         if (_bleDelegate == null) {
             return null;
         }
-        return _bleDelegate.getVibrationRmsMg();
+        return _bleDelegate.getReading();
     }
 
     // Return the initial view of your application here

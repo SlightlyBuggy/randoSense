@@ -13,9 +13,9 @@
 #include <stdlib.h>
 
 #define RATE_HZ 833.0f
-#define HIGHPASS_HZ 2.0f
-#define SUBWINDOW 83U
+#define CLIP_G 15.99f
 #define PI_F 3.14159265f
+#define SINE_RMS 0.70710678f
 
 static int failures;
 
@@ -30,62 +30,163 @@ static void expect_near(const char *name, float actual, float expected, float to
 	}
 }
 
-/*
- * Feed `seconds` of gravity on z plus a sine of `amplitude_g` at `freq_hz`
- * on `axis`, returning the last reported RMS and the number of reports.
- */
-static float run(float seconds, float freq_hz, float amplitude_g, int axis, int *reports)
+static void expect_true(const char *name, int condition)
 {
-	struct vibration_filter filter;
-	float last = -1.0f;
-	int samples = (int)(seconds * RATE_HZ);
+	if (!condition) {
+		printf("FAIL %s\n", name);
+		failures++;
+	} else {
+		printf("ok   %s\n", name);
+	}
+}
 
-	vibration_init(&filter, RATE_HZ, HIGHPASS_HZ, SUBWINDOW);
-	*reports = 0;
-	for (int n = 0; n < samples; n++) {
-		float accel[3] = {0.0f, 0.0f, 1.0f};
-		float rms;
+/* Second-order Butterworth magnitudes (analog prototype). */
+static float lowpass_gain(float f, float fc)
+{
+	float r = f / fc;
 
-		accel[axis] += amplitude_g * sinf(2.0f * PI_F * freq_hz * (float)n / RATE_HZ);
-		if (vibration_add_sample(&filter, accel, &rms)) {
-			last = rms;
-			(*reports)++;
+	return 1.0f / sqrtf(1.0f + r * r * r * r);
+}
+
+static float highpass_gain(float f, float fc)
+{
+	float r = f / fc;
+
+	return r * r / sqrtf(1.0f + r * r * r * r);
+}
+
+struct tone {
+	float freq_hz;
+	float amplitude_g;
+	int axis;
+};
+
+/*
+ * Feed gravity (split across axes, as for a tilted mount) plus the given
+ * tones. Runs 3 s to settle, discards that window, then reports a 2 s window.
+ */
+static void run(const struct tone *tones, int tone_count, struct vibration_report *report)
+{
+	static const float gravity[3] = {0.30f, -0.40f, 0.866f};
+	struct vibration_bands bands;
+	int settle = (int)(3.0f * RATE_HZ);
+	int total = settle + (int)(2.0f * RATE_HZ);
+
+	vibration_init(&bands, RATE_HZ, CLIP_G);
+	for (int n = 0; n < total; n++) {
+		float accel[3] = {gravity[0], gravity[1], gravity[2]};
+		float t = (float)n / RATE_HZ;
+
+		for (int i = 0; i < tone_count; i++) {
+			accel[tones[i].axis] +=
+				tones[i].amplitude_g * sinf(2.0f * PI_F * tones[i].freq_hz * t);
+		}
+		vibration_add_sample(&bands, accel);
+		if (n == settle - 1) {
+			vibration_take(&bands, report);
 		}
 	}
-	return last;
+	vibration_take(&bands, report);
+}
+
+static void test_gravity_alone_is_silent(void)
+{
+	struct vibration_report report;
+
+	run(NULL, 0, &report);
+	expect_near("gravity: low band", report.low_rms_g, 0.0f, 0.001f);
+	expect_near("gravity: high band", report.high_rms_g, 0.0f, 0.001f);
+	expect_near("gravity: peak is the largest axis", report.peak_abs_g, 0.866f, 0.001f);
+	expect_true("gravity: not clipped", !report.clipped);
+	expect_true("gravity: 2 s of samples", report.samples == (uint32_t)(2.0f * RATE_HZ));
+}
+
+static void test_10hz_lands_in_low_band(void)
+{
+	const struct tone tone = {10.0f, 0.5f, 2};
+	struct vibration_report report;
+
+	run(&tone, 1, &report);
+	expect_near("10 Hz: low band", report.low_rms_g,
+		    0.5f * SINE_RMS * highpass_gain(10.0f, 2.0f) * lowpass_gain(10.0f, 25.0f),
+		    0.01f);
+	expect_near("10 Hz: high band leakage", report.high_rms_g,
+		    0.5f * SINE_RMS * highpass_gain(10.0f, 25.0f) * lowpass_gain(10.0f, 200.0f),
+		    0.01f);
+}
+
+static void test_80hz_lands_in_high_band(void)
+{
+	const struct tone tone = {80.0f, 0.5f, 0};
+	struct vibration_report report;
+
+	run(&tone, 1, &report);
+	expect_near("80 Hz: high band", report.high_rms_g,
+		    0.5f * SINE_RMS * highpass_gain(80.0f, 25.0f) * lowpass_gain(80.0f, 200.0f),
+		    0.01f);
+	expect_near("80 Hz: low band leakage", report.low_rms_g,
+		    0.5f * SINE_RMS * lowpass_gain(80.0f, 25.0f), 0.01f);
+}
+
+static void test_bands_add_across_axes(void)
+{
+	const struct tone tones[] = {{10.0f, 0.4f, 0}, {10.0f, 0.3f, 1}, {80.0f, 1.0f, 2}};
+	struct vibration_report report;
+	float low_gain = highpass_gain(10.0f, 2.0f) * lowpass_gain(10.0f, 25.0f);
+
+	run(tones, 3, &report);
+	/* 0.4 and 0.3 on two axes combine like a 0.5 amplitude. */
+	expect_near("two axes: low band", report.low_rms_g, 0.5f * SINE_RMS * low_gain, 0.02f);
+	expect_near("two axes: high band", report.high_rms_g,
+		    1.0f * SINE_RMS * highpass_gain(80.0f, 25.0f) * lowpass_gain(80.0f, 200.0f),
+		    0.02f);
+}
+
+static void test_slow_tilt_is_removed(void)
+{
+	const struct tone tone = {0.5f, 0.3f, 1};
+	struct vibration_report report;
+
+	run(&tone, 1, &report);
+	expect_true("0.5 Hz tilt: low band attenuated", report.low_rms_g < 0.02f);
+	expect_true("0.5 Hz tilt: high band ~0", report.high_rms_g < 0.001f);
+}
+
+static void test_clip_and_peak_reset_each_window(void)
+{
+	struct vibration_bands bands;
+	struct vibration_report report;
+	const float rest[3] = {0.0f, 0.0f, 1.0f};
+	const float hit[3] = {-16.0f, 2.0f, 1.0f};
+	const float big[3] = {0.0f, 12.0f, 1.0f};
+
+	vibration_init(&bands, RATE_HZ, CLIP_G);
+	vibration_add_sample(&bands, rest);
+	vibration_add_sample(&bands, hit);
+	vibration_add_sample(&bands, rest);
+	vibration_take(&bands, &report);
+	expect_true("clip: flagged", report.clipped);
+	expect_near("clip: peak", report.peak_abs_g, 16.0f, 0.001f);
+
+	vibration_add_sample(&bands, big);
+	vibration_take(&bands, &report);
+	expect_true("next window: not clipped", !report.clipped);
+	expect_near("next window: peak", report.peak_abs_g, 12.0f, 0.001f);
+
+	vibration_take(&bands, &report);
+	expect_true("empty window: no samples", report.samples == 0U);
+	expect_near("empty window: low band", report.low_rms_g, 0.0f, 0.0f);
+	expect_near("empty window: peak", report.peak_abs_g, 0.0f, 0.0f);
 }
 
 int main(void)
 {
-	int reports;
-	float rms;
-
-	/* Gravity alone, any orientation: nothing after the high-pass. */
-	rms = run(5.0f, 0.0f, 0.0f, 2, &reports);
-	expect_near("gravity only reads ~0", rms, 0.0f, 0.001f);
-
-	/* No report until the 1 s window is full, then one per sub-window. */
-	rms = run((float)(SUBWINDOW * VIBRATION_SUBWINDOWS - 1U) / RATE_HZ, 0.0f, 0.0f, 2,
-		  &reports);
-	expect_near("no report before window fills", (float)reports, 0.0f, 0.0f);
-	rms = run((float)(SUBWINDOW * (VIBRATION_SUBWINDOWS + 4U)) / RATE_HZ, 0.0f, 0.0f, 2,
-		  &reports);
-	expect_near("one report per sub-window once full", (float)reports, 5.0f, 0.0f);
-
-	/* A sine well above the cutoff reads amplitude / sqrt(2). */
-	rms = run(5.0f, 30.0f, 0.5f, 2, &reports);
-	expect_near("30 Hz 0.5 g on z", rms, 0.5f / sqrtf(2.0f), 0.005f);
-	rms = run(5.0f, 120.0f, 2.0f, 0, &reports);
-	expect_near("120 Hz 2 g on x", rms, 2.0f / sqrtf(2.0f), 0.02f);
-
-	/* Slow tilt-like motion is attenuated (first-order: 0.5 Hz -> ~24%). */
-	rms = run(10.0f, 0.5f, 0.5f, 1, &reports);
-	if (rms > 0.5f / sqrtf(2.0f) * 0.3f) {
-		printf("FAIL 0.5 Hz is not attenuated: %.5f\n", rms);
-		failures++;
-	} else {
-		printf("ok   0.5 Hz attenuated: %.5f\n", rms);
-	}
+	test_gravity_alone_is_silent();
+	test_10hz_lands_in_low_band();
+	test_80hz_lands_in_high_band();
+	test_bands_add_across_axes();
+	test_slow_tilt_is_removed();
+	test_clip_and_peak_reset_each_window();
 
 	if (failures != 0) {
 		printf("%d failure(s)\n", failures);

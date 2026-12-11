@@ -13,7 +13,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from pipeline.ingest import ingest  # noqa: E402
 from pipeline.network import build_network  # noqa: E402
-from pipeline.process_activity import default_activity_id, source_hashes  # noqa: E402
+from pipeline.process_activity import (  # noqa: E402
+    MANIFEST_SCHEMA_VERSION,
+    default_activity_id,
+    source_hashes,
+)
 from pipeline.tests.test_network import DEG_M, osm_xml  # noqa: E402
 
 
@@ -26,7 +30,13 @@ def fake_process_activity(fit_path: Path, packet_csv: Path | None, output_root: 
     run = output_root / f"{activity_id}-{content_hash}"
     run.mkdir(parents=True, exist_ok=True)
     (run / "manifest.json").write_text(
-        json.dumps({"activity_id": activity_id, "content_sha256": content_hash}),
+        json.dumps(
+            {
+                "schema_version": MANIFEST_SCHEMA_VERSION,
+                "activity_id": activity_id,
+                "content_sha256": content_hash,
+            }
+        ),
         encoding="utf-8",
     )
     with (run / "silver_records.csv").open("w", newline="", encoding="utf-8") as out:

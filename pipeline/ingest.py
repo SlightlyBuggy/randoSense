@@ -4,7 +4,8 @@
 For each FIT file, runs ``process_activity`` → ``map_match`` → ``segments`` and skips any step
 whose recorded inputs still match:
 
-- silver records: a run directory for the same activity ID and content hash already exists
+- silver records: a run directory for the same activity ID and content hash already exists, with
+  the current manifest schema
 - map matching: ``map_match.json`` has the current schema, the run's content hash, and the
   running Valhalla's tileset
 - segment passes: ``segment_passes.json`` has the current schema, the network version, and the
@@ -27,6 +28,7 @@ from typing import Any
 from pipeline import map_match, segments
 from pipeline.network import Network, sha256_file
 from pipeline.process_activity import (
+    MANIFEST_SCHEMA_VERSION,
     default_activity_id,
     process_activity,
     run_directory_path,
@@ -53,6 +55,7 @@ def silver_is_current(run_directory: Path, content_hash: str) -> bool:
     manifest = read_json(run_directory / "manifest.json")
     return (
         manifest is not None
+        and manifest.get("schema_version") == MANIFEST_SCHEMA_VERSION
         and manifest.get("content_sha256") == content_hash
         and (run_directory / "silver_records.csv").exists()
     )

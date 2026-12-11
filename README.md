@@ -27,7 +27,7 @@ randoSense/
 - [ ] **Generate a developer key.** Run **Monkey C: Generate a Developer Key** and back it up somewhere safe. Keep it out of Git; the local key at `ciq/tools/developer_key` is ignored.
 - [ ] **Create the project.** Run **Monkey C: New Project** → *Data Field*, targeting `ciq/BikeSensor`, and select your Edge model in the manifest. Give each additional field its own directory under `ciq/`.
 - [ ] **Run it in the simulator.** Launch it to see the field on a simulated Edge. The simulator can play back a FIT file from a real ride.
-- [x] **Add a recorded field.** The app reads the XIAO notification payload (little-endian `uint16` sequence plus `uint16` vibration RMS in mg) and writes the `randoSense_vibration_rms_mg` FIT record field. End-to-end testing with the physical sensor is still pending. FIT record fields are saved about once per second or at Smart Recording intervals, not at the sensor's 10 Hz notification rate.
+- [x] **Add a recorded field.** The app decodes Packet v1 from the XIAO (see [docs/packet-spec.md](docs/packet-spec.md)) and writes its vibration bands, peak acceleration, clipping flag and sequence as `randoSense_*` FIT record fields. FIT record fields are saved about once per second or at Smart Recording intervals, so they sample the 1 Hz packets rather than store every one.
 - [ ] **Sideload it to the Edge.** Run **Monkey C: Build for Device** to get a `.prg`, plug in the Edge, and copy it into `GARMIN/APPS`. On macOS, use [OpenMTP](https://openmtp.ganeshrvel.com/) to copy the file to the Edge.
 - [ ] **Add it to a data screen.** On the Edge: ride profile → Data Screens → pick a field slot → choose the field from the Connect IQ list.
 - [ ] **Record and verify.** Record a short activity and sync it. Download the original FIT file from Garmin Connect, then run:
@@ -36,14 +36,14 @@ randoSense/
   python3 -m venv .venv
   source .venv/bin/activate
   pip install -r ciq/tools/requirements.txt
-  python ciq/tools/verify_fit.py ~/Downloads/<activity>.fit --field randoSense_vibration_rms_mg
+  python ciq/tools/verify_fit.py ~/Downloads/<activity>.fit --field randoSense_vib_rms_low_mg
   ```
 
   An online FIT viewer also works.
 
 ## Sensor firmware
 
-The `firmware/` directory contains a Zephyr BLE peripheral for the Seeed XIAO nRF52840 Sense. Its first milestone advertises a custom vibration service and sends synthetic 10 Hz RMS readings; IMU sampling and end-to-end hardware testing remain. See [firmware/README.md](firmware/README.md) for the GATT protocol and build instructions.
+The `firmware/` directory contains a Zephyr BLE peripheral for the Seeed XIAO nRF52840 Sense. It samples the onboard IMU and sends Packet v1 once a second: vibration RMS in two bands, peak acceleration and a clipping flag. See [firmware/README.md](firmware/README.md) for the GATT protocol and build instructions.
 
 ## Pipeline prototype
 

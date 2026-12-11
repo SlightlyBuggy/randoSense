@@ -17,11 +17,21 @@ from typing import Any
 
 import fitdecode
 
-PACKET_FORMAT = struct.Struct("<BBHHHHB")
+# Bump when silver_records.csv or manifest.json change shape.
+MANIFEST_SCHEMA_VERSION = 2
+PACKET_FORMAT = struct.Struct("<BBHHHHBB")
 PACKET_VERSION = 1
 FLAG_WIND_VALID = 1 << 0
 FLAG_IMU_OK = 1 << 1
-RESERVED_FLAGS = 0xFC
+FLAG_IMU_CLIPPED = 1 << 2
+RESERVED_FLAGS = 0xF8
+# Developer fields the Connect IQ field writes from Packet v1 (docs/packet-spec.md). FIT invalid
+# values decode as None.
+FIT_VIB_LOW_MG = "randoSense_vib_rms_low_mg"
+FIT_VIB_HIGH_MG = "randoSense_vib_rms_high_mg"
+FIT_PEAK_MG = "randoSense_peak_accel_mg"
+FIT_CLIPPED = "randoSense_imu_clipped"
+FIT_SEQ = "randoSense_packet_seq"
 
 FIT_COLUMNS = (
     "timestamp",
@@ -42,6 +52,8 @@ PACKET_COLUMNS = (
     "wind_app_speed_m_s",
     "wind_app_dir_deg",
     "imu_ok",
+    "imu_clipped",
+    "peak_accel_g",
 )
 ACTIVITY_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 GARMIN_FIT_NAME_PATTERN = re.compile(r"(\d+)_ACTIVITY", re.IGNORECASE)
@@ -50,11 +62,13 @@ GARMIN_FIT_NAME_PATTERN = re.compile(r"(\d+)_ACTIVITY", re.IGNORECASE)
 @dataclass(frozen=True)
 class SensorPacket:
     sequence: int
-    vibration_rms_low_g: float
-    vibration_rms_high_g: float
+    vibration_rms_low_g: float | None
+    vibration_rms_high_g: float | None
     wind_apparent_speed_m_s: float | None
     wind_apparent_direction_deg: float | None
     imu_ok: bool
+    imu_clipped: bool
+    peak_accel_g: float | None
 
 
 def decode_packet(packet_hex: str) -> SensorPacket:
@@ -77,6 +91,7 @@ def decode_packet(packet_hex: str) -> SensorPacket:
         wind_speed_cm_s,
         wind_dir_tenths,
         flags,
+        peak_tenths_g,
     ) = PACKET_FORMAT.unpack(payload)
     if version != PACKET_VERSION:
         raise ValueError(f"unsupported packet version: {version}")
@@ -84,13 +99,16 @@ def decode_packet(packet_hex: str) -> SensorPacket:
         raise ValueError(f"reserved flag bits must be zero; got 0x{flags:02x}")
 
     wind_valid = bool(flags & FLAG_WIND_VALID)
+    imu_ok = bool(flags & FLAG_IMU_OK)
     return SensorPacket(
         sequence=sequence,
-        vibration_rms_low_g=vibration_low_mg / 1000.0,
-        vibration_rms_high_g=vibration_high_mg / 1000.0,
+        vibration_rms_low_g=vibration_low_mg / 1000.0 if imu_ok else None,
+        vibration_rms_high_g=vibration_high_mg / 1000.0 if imu_ok else None,
         wind_apparent_speed_m_s=wind_speed_cm_s / 100.0 if wind_valid else None,
         wind_apparent_direction_deg=wind_dir_tenths / 10.0 if wind_valid else None,
-        imu_ok=bool(flags & FLAG_IMU_OK),
+        imu_ok=imu_ok,
+        imu_clipped=bool(flags & FLAG_IMU_CLIPPED),
+        peak_accel_g=peak_tenths_g / 10.0 if imu_ok else None,
     )
 
 
@@ -198,7 +216,35 @@ def packet_columns(packet: SensorPacket | None) -> dict[str, Any]:
         "wind_app_speed_m_s": packet.wind_apparent_speed_m_s,
         "wind_app_dir_deg": packet.wind_apparent_direction_deg,
         "imu_ok": packet.imu_ok,
+        "imu_clipped": packet.imu_clipped,
+        "peak_accel_g": packet.peak_accel_g,
     }
+
+
+def fit_packet_columns(developer_fields: dict[str, Any]) -> dict[str, Any] | None:
+    """Packet columns from the Connect IQ field's Packet v1 developer fields, if recorded.
+
+    Returns None when the record has none of them. A record whose fields are all invalid (no
+    current packet, or the IMU not sampling) gives empty measurement columns.
+    """
+    names = (FIT_VIB_LOW_MG, FIT_VIB_HIGH_MG, FIT_PEAK_MG, FIT_CLIPPED, FIT_SEQ)
+    if not any(name in developer_fields for name in names):
+        return None
+
+    def g(name: str) -> float | None:
+        value = developer_fields.get(name)
+        return None if value is None else float(value) / 1000.0
+
+    clipped = developer_fields.get(FIT_CLIPPED)
+    columns = dict.fromkeys(PACKET_COLUMNS)
+    columns.update(
+        packet_seq=developer_fields.get(FIT_SEQ),
+        vib_rms_low_g=g(FIT_VIB_LOW_MG),
+        vib_rms_high_g=g(FIT_VIB_HIGH_MG),
+        peak_accel_g=g(FIT_PEAK_MG),
+        imu_clipped=None if clipped is None else bool(clipped),
+    )
+    return columns
 
 
 def inspect_fit(path: Path) -> tuple[int, set[datetime], set[str]]:
@@ -296,13 +342,21 @@ def process_activity(
             row = normalized_fit_record(native_fields, developer_fields)
             timestamp = fit_record_timestamp(native_fields)
             packet = packet_samples.get(timestamp)
+            recorded = fit_packet_columns(developer_fields)
             if packet is not None:
+                if recorded is not None:
+                    raise ValueError(
+                        f"{format_utc_timestamp(timestamp)}: the FIT record already holds "
+                        "Packet v1 fields; a packet sidecar is only for FIT files without them"
+                    )
                 matched_count += 1
-            row.update(packet_columns(packet))
+                row.update(packet_columns(packet))
+            else:
+                row.update(recorded or packet_columns(None))
             writer.writerow(row)
 
     manifest = {
-        "schema_version": 1,
+        "schema_version": MANIFEST_SCHEMA_VERSION,
         "activity_id": activity_id,
         "source_fit": fit_path.name,
         "source_fit_sha256": fit_hash,

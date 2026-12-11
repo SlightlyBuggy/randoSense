@@ -27,12 +27,12 @@ Key principle: **Garmin does time alignment and persistence.** Sensor values lan
 
 ### Current prototype vs intended design
 
-The repository currently contains a BLE smoke-test prototype, not the complete design above:
+The repository currently contains a working prototype that differs from the design above in these ways:
 
 - The firmware uses Zephyr / nRF Connect SDK 3.4.3; Arduino with the Seeed nRF52 core and Adafruit Bluefruit remains the design target.
-- The firmware advertises as `randoSense`, with service UUID `9c4a1000-7b6d-4ec1-9e21-2fb762a80000` and notify characteristic UUID `9c4a1001-7b6d-4ec1-9e21-2fb762a80000`. Packet v1's target name is `RideSensor`; its service and characteristic UUIDs remain TBD.
-- The prototype sends one measured RMS value (all axes, 2 Hz high-pass, 1 s sliding window from the IMU at 833 Hz) in a four-byte notification at about 10 Hz. It does not implement the versioned vibration-band / optional-wind packet. See `docs/packet-spec.md` for the exact prototype-to-target differences and target packet contract.
-- The current CIQ field displays and records that RMS in mg (FIT files recorded with the earlier synthetic firmware are test data only). The target design records packet values in real units at FIT record cadence; sensor notifications are not all guaranteed to become FIT samples.
+- The device is named `randoSense` (not `RideSensor`); identifiers are in `docs/packet-spec.md`.
+- The firmware sends Packet v1 at 1 Hz with two vibration bands computed from all three axes, not vertically weighted; wind fields are always invalid.
+- Rides recorded before Packet v1 carry a single `randoSense_vibration_rms_mg` field (FIT files from the earlier synthetic firmware are test data only).
 
 ## Repo layout
 
@@ -56,7 +56,7 @@ test-vectors/      shared example packets + expected decoded values
 - **BLE role:** peripheral / GATT server
   - One custom service, one characteristic, properties READ + NOTIFY
   - Notify **one packed packet per second** (layout in `docs/packet-spec.md`)
-  - Advertise the 128-bit service UUID; put device name `RideSensor` in the scan response (both don't fit in the advertising packet)
+  - Advertise the 128-bit service UUID; put the device name in the scan response (both don't fit in the advertising packet)
   - Restart advertising on disconnect
 - **Future (Phase 5):** also act as BLE **central** to a Calypso ultrasonic anemometer (dual-role) and relay wind values in the same packet
 - **Alternative wind (Phase 4):** Sensirion SDP810/SDP31 differential-pressure sensor + pitot on I2C (D4 SDA / D5 SCL), headwind component only

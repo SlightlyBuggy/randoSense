@@ -19,6 +19,11 @@
  */
 #define IMU_RATE_HZ 833.0f
 
+/* Largest reading at the ±16 g range: 32767 counts at 0.488 mg per count.
+ * A reading this large may be a clipped hit.
+ */
+#define IMU_FULL_SCALE_G (32767.0f * 0.000488f)
+
 /* About 100 ms of samples per wake-up. */
 #define IMU_FIFO_THRESHOLD_SAMPLES 83U
 

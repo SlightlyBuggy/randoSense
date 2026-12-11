@@ -11,7 +11,7 @@ There are three components: `firmware/` (Zephyr/NCS C), `ciq/<FieldName>/` (Monk
 ## Source-of-truth documents
 
 - `docs/packet-spec.md` is the **only** definition of the BLE wire contract. Refer to it; do not copy packet layouts into code comments, instructions, or other docs.
-- The packet spec describes the *target* Packet v1 (11 bytes, versioned, 1 Hz, device `RideSensor`, UUIDs TBD). The **current prototype does not match it**: the firmware and CIQ field use a 4-byte smoke-test payload (`uint16 seq` + `uint16 vibration_rms_mg`, little-endian) at 10 Hz, device `randoSense`, service `9c4a1000-…`. The pipeline already decodes Packet v1. The spec's discrepancy table lists the differences.
+- Firmware, CIQ field and pipeline all implement Packet v1 (12 bytes, versioned, 1 Hz, device `randoSense`, characteristic `9c4a1002-…`). Wind fields are defined but not yet produced. The CIQ field records it as the `randoSense_*` developer fields listed in the spec; rides from before v1 have only `randoSense_vibration_rms_mg`.
 - When changing the protocol, update all three decoders/encoders and `test-vectors/packet-v1.csv` together. After v1 ships, an incompatible change requires bumping the version byte.
 - `docs/DESIGN.md` describes the intended architecture. Check the current source and the component READMEs before changing toolchains or moving directories.
 
@@ -35,10 +35,10 @@ There are three components: `firmware/` (Zephyr/NCS C), `ciq/<FieldName>/` (Monk
 ## Connect IQ (`ciq/BikeSensor/`)
 
 - Edge 1050 data field. It needs API 3.1+ and the `BluetoothLowEnergy` permission. It is built through the VS Code Monkey C extension (`monkey.jungle` → `manifest.xml`). The developer key lives at `ciq/tools/developer_key` and is gitignored.
-- `BikeSensorBleDelegate.mc` runs the central workflow: scan for the service UUID → connect/pair → discover the characteristic → write the CCCD → handle notifications in `onCharacteristicChanged`. BLE requests must be serialized: start each step from the previous step's callback, and resume scanning after a disconnect. `BikeSensorView.mc` reads the latest value through the app and writes the `randoSense_vibration_rms_mg` FIT field.
+- `BikeSensorBleDelegate.mc` runs the central workflow: scan for the service UUID → connect/pair → discover the characteristic → write the CCCD → handle notifications in `onCharacteristicChanged`. BLE requests must be serialized: start each step from the previous step's callback, and resume scanning after a disconnect. `BikeSensorView.mc` reads the latest reading through the app and writes the Packet v1 FIT fields, or FIT invalid values when there is no current reading.
 - Follow `docs/packet-spec.md` for decoding, validation, version handling, and unit conversion.
 - The simulator is not a BLE acceptance test. BLE must be validated on the real Edge.
-- To check a recorded activity: `pip install -r ciq/tools/requirements.txt && python ciq/tools/verify_fit.py <activity>.fit --field randoSense_vibration_rms_mg`
+- To check a recorded activity: `pip install -r ciq/tools/requirements.txt && python ciq/tools/verify_fit.py <activity>.fit` (lists every developer field; `--field <name>` checks one)
 
 ## Pipeline (`pipeline/`)
 

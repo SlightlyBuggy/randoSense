@@ -1,14 +1,20 @@
 /*
  * SPDX-License-Identifier: Apache-2.0
  *
- * Vibration RMS from accelerometer samples. Plain C with no Zephyr
- * dependencies so it can be unit-tested on the host (firmware/tests/).
+ * Band-limited vibration RMS from accelerometer samples. Plain C with no
+ * Zephyr dependencies so it can be unit-tested on the host (firmware/tests/).
  *
- * Each sample is high-passed per axis to remove gravity and slow tilt, then
- * the squared magnitude of the remaining (dynamic) acceleration is summed in
- * sub-windows. When a sub-window closes, the RMS over the last
- * VIBRATION_SUBWINDOWS sub-windows is reported, giving a sliding window
- * that advances by one sub-window at a time.
+ * Each axis runs two filter chains of second-order Butterworth sections:
+ * low band = high-pass at VIBRATION_LOW_HZ then low-pass at VIBRATION_SPLIT_HZ,
+ * high band = high-pass at VIBRATION_SPLIT_HZ then low-pass at
+ * VIBRATION_HIGH_HZ. Both remove gravity and slow tilt. The squared outputs of
+ * all three axes are summed per band, and vibration_take() returns the RMS of
+ * each band since the previous take, so the caller's timer sets the window.
+ * Band edges are provisional; docs/packet-spec.md is the reference.
+ *
+ * The same take also reports the largest absolute single-axis reading
+ * (including gravity) and whether any reading reached the clip threshold, so
+ * hits beyond the accelerometer's range can be detected.
  */
 #ifndef RANDO_SENSE_VIBRATION_H_
 #define RANDO_SENSE_VIBRATION_H_
@@ -16,39 +22,52 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define VIBRATION_SUBWINDOWS 10
+#define VIBRATION_LOW_HZ 2.0f
+#define VIBRATION_SPLIT_HZ 25.0f
+#define VIBRATION_HIGH_HZ 200.0f
 
-struct vibration_filter {
-	float alpha;
-	float prev_in[3];
-	float prev_out[3];
+struct vibration_biquad {
+	float b0, b1, b2, a1, a2;
+	float z1, z2;
+};
+
+struct vibration_bands {
+	struct vibration_biquad low_highpass[3];
+	struct vibration_biquad low_lowpass[3];
+	struct vibration_biquad high_highpass[3];
+	struct vibration_biquad high_lowpass[3];
+	float clip_threshold_g;
 	bool primed;
 
-	uint32_t samples_per_subwindow;
-	float subwindow_sumsq;
-	uint32_t subwindow_count;
+	float low_sumsq;
+	float high_sumsq;
+	uint32_t count;
+	float peak_abs_g;
+	bool clipped;
+};
 
-	float ring_sumsq[VIBRATION_SUBWINDOWS];
-	uint32_t ring_count[VIBRATION_SUBWINDOWS];
-	uint8_t ring_pos;
-	uint8_t ring_filled;
+struct vibration_report {
+	float low_rms_g;
+	float high_rms_g;
+	/* Largest absolute single-axis reading, gravity included. */
+	float peak_abs_g;
+	/* A reading reached clip_threshold_g: the true peak may be higher. */
+	bool clipped;
+	/* Samples in the window; 0 means no data, with all values 0. */
+	uint32_t samples;
 };
 
 /*
  * sample_rate_hz: accelerometer output data rate.
- * highpass_hz: first-order high-pass cutoff (removes gravity).
- * samples_per_subwindow: samples per reporting step.
+ * clip_threshold_g: absolute reading treated as the sensor's limit.
  */
-void vibration_init(struct vibration_filter *filter, float sample_rate_hz,
-		    float highpass_hz, uint32_t samples_per_subwindow);
+void vibration_init(struct vibration_bands *bands, float sample_rate_hz,
+		    float clip_threshold_g);
 
-/*
- * Add one sample (acceleration per axis, in g). Returns true when a
- * sub-window closes and the window is full, with the RMS of the dynamic
- * acceleration magnitude (in g) over the last VIBRATION_SUBWINDOWS
- * sub-windows written to *rms_g.
- */
-bool vibration_add_sample(struct vibration_filter *filter, const float accel_g[3],
-			  float *rms_g);
+/* Add one sample (acceleration per axis, in g). */
+void vibration_add_sample(struct vibration_bands *bands, const float accel_g[3]);
+
+/* Report the window since the last take and start a new one. */
+void vibration_take(struct vibration_bands *bands, struct vibration_report *report);
 
 #endif /* RANDO_SENSE_VIBRATION_H_ */

@@ -1,3 +1,4 @@
-timestamp,packet_hex,seq,vib_rms_low_g,vib_rms_high_g,wind_app_speed_m_s,wind_app_dir_deg,imu_ok
-2025-01-01T00:00:00Z,01 2A 2C 03 AA 05 00 00 00 00 02,42,0.812,1.45,,,True
-2025-01-01T00:00:01Z,01 FF 78 00 31 01 7B 02 AB 09 03,255,0.12,0.305,6.35,247.5,True
+timestamp,packet_hex,seq,vib_rms_low_g,vib_rms_high_g,wind_app_speed_m_s,wind_app_dir_deg,imu_ok,imu_clipped,peak_accel_g
+2025-01-01T00:00:00Z,01 2A 2C 03 AA 05 00 00 00 00 02 23,42,0.812,1.45,,,True,False,3.5
+2025-01-01T00:00:01Z,01 FF 78 00 31 01 7B 02 AB 09 03 0A,255,0.12,0.305,6.35,247.5,True,False,1.0
+2025-01-01T00:00:02Z,01 07 D2 04 8A 0C 00 00 00 00 06 A0,7,1.234,3.21,,,True,True,16.0
