@@ -138,6 +138,30 @@ class SegmentTests(unittest.TestCase):
         self.assertIsNone(row["median_log_vib_rms_high_g"])
         self.assertAlmostEqual(row["segment_coverage"], 35 / row["segment_length_m"], places=2)
 
+    def test_pass_statistics_count_each_packet_once(self) -> None:
+        def v1(second, lon_m, seq, low, high, peak, clipped="False"):
+            row = record(second, metres(lon_m), vib_low=low)
+            row.update(
+                vib_rms_high_g=str(high), packet_seq=str(seq), peak_accel_g=str(peak),
+                imu_clipped=clipped,
+            )
+            return row
+
+        records = [
+            v1(0, 5, 41, 0.3, 0.4, 2.0),
+            v1(1, 10, 41, 0.3, 0.4, 2.0),  # the same packet recorded again
+            v1(2, 15, 43, 0.6, 0.8, 16.0, clipped="True"),
+            v1(3, 20, 44, 0.9, 1.2, 3.0),
+        ]
+        [segment_pass] = self.passes(records)
+        row = pass_row("v1", "ride", segment_pass)
+        self.assertEqual(row["moving_point_count"], 4)
+        self.assertEqual(row["packet_count"], 3)
+        # Totals 0.5, 1.0, 1.5 g: the repeat would have pulled the median down to 0.75.
+        self.assertAlmostEqual(row["median_log_vib_rms_g"], math.log(1.0))
+        self.assertAlmostEqual(row["max_peak_accel_g"], 16.0)
+        self.assertEqual(row["clipped_packet_count"], 1)
+
     def test_segment_run_writes_outputs(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             run = Path(temp_dir)

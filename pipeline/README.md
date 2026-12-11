@@ -31,8 +31,8 @@ To parse an FIT without a packet sidecar, omit `--packets-csv`.
 Segments come from the map, not from rides, so every step below except the network build is per activity:
 
 1. `pipeline/network.py` builds the segmentation once from the OSM extract: ways joined into strokes, each cut into ~75 m segments in both directions. It writes `pipeline/output/network/<version>/network.sqlite`; the version is a hash of the extract and parameters, and rebuilding the same inputs reuses it.
-2. `pipeline/map_match.py` matches one processed run with Valhalla and writes `matched_records.csv` (each GPS record's matched edge, OSM way, and position, plus speed and vibration), `matched_edges.csv` (the ordered edge path), and `map_match.json` into the run directory.
-3. `pipeline/segments.py` places one or more matched runs on the network and writes `segment_passes.csv` and `segment_passes.json` into each run directory.
+2. `pipeline/map_match.py` matches one processed run with Valhalla and writes `matched_records.csv` (each GPS record's matched edge, OSM way, and position, plus speed, vibration, packet sequence number, peak acceleration, and clipped flag), `matched_edges.csv` (the ordered edge path), and `map_match.json` into the run directory.
+3. `pipeline/segments.py` places one or more matched runs on the network and writes `segment_passes.csv` and `segment_passes.json` into each run directory. Each pass carries the median log vibration RMS per band and for both bands combined (root sum of squares), the largest peak acceleration, and the number of clipped packets. A packet that the Edge recorded in two consecutive records (same sequence number) is counted once.
 
 Start Valhalla locally from the repository root; the first start downloads the Kansas OSM extract and builds routing tiles into a Docker volume, which takes several minutes. Build the network from the **same** extract Valhalla used, copied out of its volume:
 
@@ -63,10 +63,10 @@ Garmin's `<number>_ACTIVITY.fit` names give the activity ID `<number>`. The netw
 `pipeline/heatmap.py` draws one HTML map from the segment passes of one or more runs (all on the same network version):
 
 ```sh
-python -m pipeline.heatmap pipeline/output/<activity-id>-<hash> ... -o pipeline/output/heatmap.html
+python -m pipeline.heatmap pipeline/output/<activity-id>-<hash> ... [--band total|low|high] -o pipeline/output/heatmap.html
 ```
 
-Each segment is drawn per direction, offset to the right of travel, and coloured by vibration RMS normalized to 15 mph (24 km/h). This is a provisional stand-in for the gold model in `docs/DESIGN.md`: there is only one setup so far, and the speed exponent is fitted from the given passes. It compares passes at the same location (either direction) when at least 10 locations were ridden more than once, and otherwise uses a pooled fit. A segment's value is the median over its passes; passes covering under half the segment or with fewer than 3 moving points are left out. The colour classes are fixed in mg so maps stay comparable across rides. The page loads Leaflet and an Esri basemap from the web and embeds ride locations, so it stays under `pipeline/output/`.
+Each segment is drawn per direction, offset to the right of travel, and coloured by Packet v1 vibration RMS normalized to 15 mph (24 km/h): both bands combined by default, or one band with `--band`. Rides recorded before Packet v1 add nothing to the map. Places where the IMU clipped at ±16 g are marked with dots, which the sidebar can hide. This is a provisional stand-in for the gold model in `docs/DESIGN.md`: there is only one setup so far, and the speed exponent is fitted from the given passes. It compares passes at the same location (either direction) when at least 10 locations were ridden more than once, and otherwise uses a pooled fit. A segment's value is the median over its passes; passes covering under half the segment or with fewer than 3 moving points are left out. The colour classes are fixed in mg so maps stay comparable across rides. The page loads Leaflet and an Esri basemap from the web and embeds ride locations, so it stays under `pipeline/output/`.
 
 ## Tests
 

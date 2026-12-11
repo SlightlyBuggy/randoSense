@@ -19,6 +19,7 @@ from pipeline.heatmap import (  # noqa: E402
     roughness_class,
     slice_polyline,
 )
+from pipeline.map_match import MATCHED_RECORD_COLUMNS  # noqa: E402
 from pipeline.network import Network, build_network  # noqa: E402
 from pipeline.segments import PASS_COLUMNS  # noqa: E402
 from pipeline.tests.test_network import DEG_M, osm_xml  # noqa: E402
@@ -108,7 +109,7 @@ class BuildMapTests(unittest.TestCase):
                     stroke_id=10, segment_index=index, direction=direction,
                     start_timestamp="2026-12-10T20:00:00Z", moving_point_count=8,
                     segment_coverage=0.9, mean_log_speed=math.log(REFERENCE_SPEED_M_S),
-                    median_log_randoSense_vibration_rms_mg=math.log(value),
+                    median_log_vib_rms_g=math.log(value / 1000),
                 )
                 rows.append(row)
             short = dict(rows[0], segment_id="10:2:f", segment_index=2, segment_coverage=0.2)
@@ -118,14 +119,31 @@ class BuildMapTests(unittest.TestCase):
                 writer.writeheader()
                 writer.writerows(rows)
 
+            # One clipped packet recorded twice (same sequence number), and an unclipped one.
+            with (run / "matched_records.csv").open("w", newline="", encoding="utf-8") as out:
+                writer = csv.DictWriter(out, fieldnames=MATCHED_RECORD_COLUMNS)
+                writer.writeheader()
+                for second, seq, clipped in ((0, 7, "True"), (1, 7, "True"), (2, 8, "False")):
+                    record = dict.fromkeys(MATCHED_RECORD_COLUMNS, "")
+                    record.update(
+                        timestamp=f"2026-12-10T20:00:0{second}Z", latitude_deg=0.0001,
+                        longitude_deg=0.0002, matched_latitude_deg=0.0, matched_longitude_deg=0.0002,
+                        speed_m_s=5.0, packet_seq=seq, imu_clipped=clipped,
+                    )
+                    writer.writerow(record)
+
             output = root / "map.html"
             summary = build_map(network_path, [run], output)
             self.assertEqual(summary["segment_count"], 3)
+            self.assertEqual(summary["impact_count"], 1)
             page = output.read_text(encoding="utf-8")
             data = json.loads(re.search(r"const DATA = (.*);\n", page).group(1))
             by_id = {s["id"]: s for s in data["segments"]}
             self.assertEqual(set(by_id), {"10:0:f", "10:0:r", "10:1:f"})
             self.assertEqual(by_id["10:1:f"]["value_mg"], 2000)
+            self.assertEqual(data["impacts"], [
+                {"at": [0.0, 0.0002], "time": "2026-12-10T20:00:00Z", "speed_kmh": 18.0}
+            ])
             self.assertEqual(by_id["10:0:f"]["name"], "Trail")
             # Forward is drawn south of the eastbound way, reverse north of it.
             self.assertLess(by_id["10:0:f"]["line"][0][0], 0)

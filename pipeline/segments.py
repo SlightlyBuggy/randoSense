@@ -29,7 +29,7 @@ from pipeline.map_match import VIBRATION_COLUMNS, optional_float
 from pipeline.network import Network, NetworkStroke, sha256_file
 
 # Bump when segment_passes.csv or segment_passes.json change shape.
-SUMMARY_SCHEMA_VERSION = 1
+SUMMARY_SCHEMA_VERSION = 2
 # Points slower than this are treated as stopped and excluded from pass statistics.
 MIN_MOVING_SPEED_M_S = 1.0
 # A matched point farther than this from its OSM way means Valhalla and the network disagree
@@ -38,6 +38,9 @@ MAX_PROJECTION_DISTANCE_M = 10.0
 # Direction of travel at a point is taken from the position change across this many points on
 # each side, within the same stroke.
 DIRECTION_WINDOW = 3
+# Both Packet v1 bands combined (root sum of squares): the all-band vibration RMS.
+TOTAL_COLUMN = "vib_rms_g"
+MEASURE_COLUMNS = (TOTAL_COLUMN, *VIBRATION_COLUMNS)
 
 PASS_COLUMNS = (
     "network_version",
@@ -54,7 +57,11 @@ PASS_COLUMNS = (
     "moving_point_count",
     "segment_coverage",
     "mean_log_speed",
-) + tuple(f"median_log_{column}" for column in VIBRATION_COLUMNS)
+    *(f"median_log_{column}" for column in MEASURE_COLUMNS),
+    "packet_count",
+    "max_peak_accel_g",
+    "clipped_packet_count",
+)
 
 
 @dataclass
@@ -65,6 +72,12 @@ class PlacedPoint:
     position_m: float
     speed_m_s: float | None
     vibration: dict[str, float | None]
+    peak_accel_g: float | None = None
+    clipped: bool = False
+    # True when this record repeats the previous record's packet (same sequence number). The
+    # Edge records about once a second and the sensor sends once a second, with no shared
+    # clock, so some packets land in two records; repeats are left out of the statistics.
+    repeat: bool = False
     direction: str | None = None
 
     @property
@@ -89,7 +102,11 @@ def place_records(
     """Locate each matched record on its stroke; None where it cannot be placed."""
     counts = {"unmatched": 0, "way_not_in_network": 0, "too_far_from_way": 0}
     placed: list[PlacedPoint | None] = []
+    previous_seq: str | None = None
     for record in records:
+        seq = record.get("packet_seq") or None
+        repeat = seq is not None and seq == previous_seq
+        previous_seq = seq
         way_id = record.get("way_id")
         lat = optional_float(record.get("matched_latitude_deg"))
         lon = optional_float(record.get("matched_longitude_deg"))
@@ -114,10 +131,21 @@ def place_records(
                 stroke=network.stroke(way.stroke_id),
                 position_m=position,
                 speed_m_s=optional_float(record.get("speed_m_s")),
-                vibration={column: optional_float(record.get(column)) for column in VIBRATION_COLUMNS},
+                vibration=with_total(
+                    {column: optional_float(record.get(column)) for column in VIBRATION_COLUMNS}
+                ),
+                peak_accel_g=optional_float(record.get("peak_accel_g")),
+                clipped=record.get("imu_clipped") == "True",
+                repeat=repeat,
             )
         )
     return placed, counts
+
+
+def with_total(vibration: dict[str, float | None]) -> dict[str, float | None]:
+    low, high = vibration.get("vib_rms_low_g"), vibration.get("vib_rms_high_g")
+    total = math.hypot(low, high) if low is not None and high is not None else None
+    return {TOTAL_COLUMN: total, **vibration}
 
 
 def runs_on_one_stroke(placed: Sequence[PlacedPoint | None]) -> list[list[PlacedPoint]]:
@@ -231,8 +259,13 @@ def pass_row(network_version: str, activity_id: str, segment_pass: SegmentPass) 
             else None
         ),
     }
-    for column in VIBRATION_COLUMNS:
-        row[f"median_log_{column}"] = median_log(point.vibration[column] for point in moving)
+    packets = [point for point in moving if not point.repeat]
+    for column in MEASURE_COLUMNS:
+        row[f"median_log_{column}"] = median_log(point.vibration[column] for point in packets)
+    peaks = [point.peak_accel_g for point in packets if point.peak_accel_g is not None]
+    row["packet_count"] = len(packets)
+    row["max_peak_accel_g"] = max(peaks) if peaks else None
+    row["clipped_packet_count"] = sum(point.clipped for point in packets)
     return row
 
 

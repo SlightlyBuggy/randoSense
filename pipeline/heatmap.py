@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Draw a roughness map from segment passes: one line per segment and direction, coloured by
-vibration RMS normalized to a reference speed.
+Packet v1 vibration RMS normalized to a reference speed, with dots where the IMU clipped.
 
 A provisional stand-in for the gold model in ``docs/DESIGN.md``: there is one setup so far, so
 the setup term is left out, and the speed exponent is fitted from the passes given. Each pass's
@@ -31,7 +31,15 @@ from pipeline.network import EARTH_RADIUS_M, Network, polyline_lengths, step_m
 
 # DESIGN.md's reference speed for normalized roughness: 15 mph.
 REFERENCE_SPEED_M_S = 6.7056
-VALUE_COLUMN = "median_log_randoSense_vibration_rms_mg"
+# The Packet v1 measure each --band choice maps (segment_passes.csv columns, in g). Rides
+# recorded before Packet v1 have none of them and add nothing to the map.
+BANDS = {
+    "total": ("median_log_vib_rms_g", "Vibration RMS, both bands (2–200 Hz)"),
+    "low": ("median_log_vib_rms_low_g", "Low-band vibration RMS (2–25 Hz)"),
+    "high": ("median_log_vib_rms_high_g", "High-band vibration RMS (25–200 Hz)"),
+}
+DEFAULT_BAND = "total"
+LOG_G_TO_MG = math.log(1000.0)
 # Passes that saw too little of their segment are left out.
 MIN_COVERAGE = 0.5
 MIN_MOVING_POINTS = 3
@@ -39,7 +47,8 @@ MIN_MOVING_POINTS = 3
 # are at least this many; otherwise it falls back to a pooled fit across all passes.
 MIN_WITHIN_GROUPS = 10
 # Class bounds in mg at the reference speed (provisional, fixed so maps stay comparable across
-# rides), and one colour per class, cool for smooth and warm for rough. The colours are the stops
+# rides; they spread the first Packet v1 ride's combined-band values over all six classes), and
+# one colour per class, cool for smooth and warm for rough. The colours are the stops
 # of Garmin's own gradient scale (blue, light blue, green, yellow, orange, red), so the map
 # reads like Garmin's ride maps.
 CLASS_BREAKS_MG = (650, 750, 900, 1100, 1400)
@@ -56,8 +65,11 @@ class SpeedFit:
     group_count: int
 
 
-def load_passes(run_directories: Sequence[Path], network_version: str) -> list[dict[str, Any]]:
-    """Usable passes from every run, as dicts with parsed numbers."""
+def load_passes(
+    run_directories: Sequence[Path], network_version: str, band: str = DEFAULT_BAND
+) -> list[dict[str, Any]]:
+    """Usable passes from every run, as dicts with parsed numbers (log values in mg)."""
+    value_column = BANDS[band][0]
     passes = []
     for run_directory in run_directories:
         with (run_directory / "segment_passes.csv").open(newline="", encoding="utf-8") as handle:
@@ -67,7 +79,7 @@ def load_passes(run_directories: Sequence[Path], network_version: str) -> list[d
                         f"{run_directory} was placed on network {row['network_version']}, "
                         f"not {network_version}; rerun pipeline.segments"
                     )
-                if not row[VALUE_COLUMN] or not row["mean_log_speed"]:
+                if not row.get(value_column) or not row["mean_log_speed"]:
                     continue
                 if float(row["segment_coverage"]) < MIN_COVERAGE:
                     continue
@@ -82,10 +94,38 @@ def load_passes(run_directories: Sequence[Path], network_version: str) -> list[d
                         "direction": row["direction"],
                         "start_timestamp": row["start_timestamp"],
                         "log_speed": float(row["mean_log_speed"]),
-                        "log_value": float(row[VALUE_COLUMN]),
+                        "log_value": float(row[value_column]) + LOG_G_TO_MG,
                     }
                 )
     return passes
+
+
+def load_impacts(run_directories: Sequence[Path]) -> list[dict[str, Any]]:
+    """Records whose packet saw the IMU clip at ±16 g, once per packet, at the matched position."""
+    impacts = []
+    for run_directory in run_directories:
+        path = run_directory / "matched_records.csv"
+        if not path.exists():
+            continue
+        previous_seq = None
+        with path.open(newline="", encoding="utf-8") as handle:
+            for row in csv.DictReader(handle):
+                seq = row.get("packet_seq") or None
+                repeat = seq is not None and seq == previous_seq
+                previous_seq = seq
+                if repeat or row.get("imu_clipped") != "True":
+                    continue
+                lat = row.get("matched_latitude_deg") or row["latitude_deg"]
+                lon = row.get("matched_longitude_deg") or row["longitude_deg"]
+                speed = row.get("speed_m_s")
+                impacts.append(
+                    {
+                        "at": [round(float(lat), 6), round(float(lon), 6)],
+                        "time": row["timestamp"],
+                        "speed_kmh": round(float(speed) * 3.6, 1) if speed else None,
+                    }
+                )
+    return impacts
 
 
 def _slope(points: Sequence[tuple[float, float]]) -> float | None:
@@ -310,14 +350,19 @@ PAGE = """<!DOCTYPE html>
   .num { font-variant-numeric: tabular-nums; }
   .muted { color: #5c5c5c; }
   .leaflet-tooltip { font: 12px/1.4 system-ui, sans-serif; }
+  #impact-toggle { display: flex; align-items: center; gap: 6px; font-size: 13px; cursor: pointer; }
+  .impact-dot { width: 10px; height: 10px; border-radius: 50%; background: #fff;
+                border: 2px solid #1f1f1f; box-sizing: border-box; }
 </style>
 </head>
 <body>
 <aside>
   <h1>Road roughness</h1>
-  <p class="sub">Vibration RMS (mg) normalized to __REF__. Each direction is drawn on its
+  <p class="sub">__MEASURE__ (mg) normalized to __REF__. Each direction is drawn on its
   right-hand side. __SUMMARY__</p>
   <div class="legend" id="legend"></div>
+  <label id="impact-toggle"><input type="checkbox" checked> <span class="impact-dot"></span>
+  IMU clipped at ±16 g (<span id="impact-count"></span>)</label>
   <h2>Roughest segments</h2>
   <ol id="roughest"></ol>
 </aside>
@@ -355,6 +400,15 @@ for (const s of DATA.segments) {
 const all = L.featureGroup(Object.values(layers));
 if (DATA.segments.length) map.fitBounds(all.getBounds(), { padding: [20, 20] });
 
+const impacts = L.layerGroup(DATA.impacts.map(i =>
+  L.circleMarker(i.at, { radius: 5, color: "#1f1f1f", weight: 2, fillColor: "#fff", fillOpacity: 1 })
+    .bindTooltip(`<b>IMU clipped (±16 g)</b><br><span class="muted">${i.time.replace("T", " ").replace("Z", " UTC")}`
+      + (i.speed_kmh === null ? "" : ` · ${i.speed_kmh} km/h`) + `</span>`)
+)).addTo(map);
+document.getElementById("impact-count").textContent = DATA.impacts.length;
+document.querySelector("#impact-toggle input").onchange = e =>
+  e.target.checked ? impacts.addTo(map) : impacts.remove();
+
 const list = document.getElementById("roughest");
 for (const s of DATA.segments.slice(-15).reverse()) {
   const li = document.createElement("li");
@@ -368,7 +422,13 @@ for (const s of DATA.segments.slice(-15).reverse()) {
 """
 
 
-def render_page(segments: list[dict[str, Any]], fit: SpeedFit, activity_ids: Sequence[str]) -> str:
+def render_page(
+    segments: list[dict[str, Any]],
+    fit: SpeedFit,
+    activity_ids: Sequence[str],
+    impacts: Sequence[dict[str, Any]] = (),
+    band: str = DEFAULT_BAND,
+) -> str:
     reference = f"{REFERENCE_SPEED_M_S * 3.6:.0f} km/h (15 mph)"
     if fit.method == "none":
         fit_text = "Speed not corrected (too few passes)."
@@ -387,29 +447,34 @@ def render_page(segments: list[dict[str, Any]], fit: SpeedFit, activity_ids: Seq
         "reference": reference,
         "classes": [{"color": c, "label": l} for c, l in zip(CLASS_COLORS, class_labels())],
         "segments": segments,
+        "impacts": list(impacts),
     }
     payload = json.dumps(data, separators=(",", ":")).replace("</", "<\\/")
     return (
         PAGE.replace("__TITLE__", "Road roughness")
+        .replace("__MEASURE__", html.escape(BANDS[band][1]))
         .replace("__REF__", html.escape(reference))
         .replace("__SUMMARY__", html.escape(summary))
         .replace("__DATA__", payload)
     )
 
 
-def build_map(network_path: Path, run_directories: Sequence[Path], output: Path) -> dict[str, Any]:
+def build_map(
+    network_path: Path, run_directories: Sequence[Path], output: Path, band: str = DEFAULT_BAND
+) -> dict[str, Any]:
     network = Network(network_path)
     try:
         version = network.version
     finally:
         network.close()
-    passes = load_passes(run_directories, version)
+    passes = load_passes(run_directories, version, band)
     fit = fit_speed_exponent(passes)
     strokes = load_strokes(network_path, (p["stroke_id"] for p in passes))
     segments = build_segments(passes, fit, strokes)
     activity_ids = sorted({p["activity_id"] for p in passes})
+    impacts = load_impacts(run_directories)
     output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(render_page(segments, fit, activity_ids), encoding="utf-8")
+    output.write_text(render_page(segments, fit, activity_ids, impacts, band), encoding="utf-8")
     return {
         "network_version": version,
         "pass_count": len(passes),
@@ -417,6 +482,7 @@ def build_map(network_path: Path, run_directories: Sequence[Path], output: Path)
         "activity_ids": activity_ids,
         "speed_exponent": fit.exponent,
         "speed_fit": fit.method,
+        "impact_count": len(impacts),
     }
 
 
@@ -429,18 +495,25 @@ def main(argv: Iterable[str] | None = None) -> int:
         default=Path(os.environ["RANDOSENSE_NETWORK"]) if os.environ.get("RANDOSENSE_NETWORK") else None,
         help="network.sqlite (default: $RANDOSENSE_NETWORK, or the only one under pipeline/output/network)",
     )
+    parser.add_argument(
+        "--band",
+        choices=sorted(BANDS),
+        default=DEFAULT_BAND,
+        help="vibration measure to map (default: total, both bands combined)",
+    )
     parser.add_argument("-o", "--output", type=Path, default=Path("pipeline/output/heatmap.html"))
     args = parser.parse_args(argv)
     from pipeline.ingest import find_network
 
     try:
         network_path = args.network or find_network(Path("pipeline/output/network"))
-        summary = build_map(network_path, args.run_directories, args.output)
+        summary = build_map(network_path, args.run_directories, args.output, args.band)
     except (OSError, ValueError, KeyError) as error:
         parser.error(str(error))
     print(
         f"{args.output}: {summary['segment_count']} segments from {summary['pass_count']} passes, "
-        f"speed exponent {summary['speed_exponent']:.2f} ({summary['speed_fit']})"
+        f"speed exponent {summary['speed_exponent']:.2f} ({summary['speed_fit']}), "
+        f"{summary['impact_count']} clipped impacts"
     )
     return 0
 
