@@ -80,7 +80,9 @@ class GeometryTests(unittest.TestCase):
         self.assertGreater(offset_right(west, 4.0)[0][0] * DEG_M, 3.9)
 
     def test_classes_follow_breaks(self) -> None:
-        self.assertEqual([roughness_class(v) for v in (100, 650, 999, 1300, 5000)], [0, 1, 2, 4, 4])
+        self.assertEqual(
+            [roughness_class(v) for v in (100, 650, 899, 900, 1399, 5000)], [0, 1, 2, 3, 4, 5]
+        )
 
 
 class BuildMapTests(unittest.TestCase):

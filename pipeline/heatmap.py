@@ -39,9 +39,11 @@ MIN_MOVING_POINTS = 3
 # are at least this many; otherwise it falls back to a pooled fit across all passes.
 MIN_WITHIN_GROUPS = 10
 # Class bounds in mg at the reference speed (provisional, fixed so maps stay comparable across
-# rides), and one colour per class (light → dark).
-CLASS_BREAKS_MG = (650, 800, 1000, 1300)
-CLASS_COLORS = ("#84b9f3", "#519ced", "#257de0", "#1b64be", "#0e3d7e")
+# rides), and one colour per class, cool for smooth and warm for rough. The colours are the stops
+# of Garmin's own gradient scale (blue, light blue, green, yellow, orange, red), so the map
+# reads like Garmin's ride maps.
+CLASS_BREAKS_MG = (650, 750, 900, 1100, 1400)
+CLASS_COLORS = ("#1976d2", "#3b97f3", "#3fc35d", "#fac746", "#f27617", "#e02c2c")
 # Each direction is drawn this far to the right of the way, so both stay visible.
 DIRECTION_OFFSET_M = 4.0
 
