@@ -58,8 +58,8 @@ test-vectors/      shared example packets + expected decoded values
   - Notify **one packed packet per second** (layout in `docs/packet-spec.md`)
   - Advertise the 128-bit service UUID; put the device name in the scan response (both don't fit in the advertising packet)
   - Restart advertising on disconnect
-- **Future (Phase 5):** also act as BLE **central** to a Calypso ultrasonic anemometer (dual-role) and relay wind values in the same packet
-- **Alternative wind (Phase 4):** Sensirion SDP810/SDP31 differential-pressure sensor + pitot on I2C (D4 SDA / D5 SCL), headwind component only
+- **Future (Phase 7):** also act as BLE **central** to a Calypso ultrasonic anemometer (dual-role) and relay wind values in the same packet
+- **Alternative wind (Phase 6):** Sensirion SDP810/SDP31 differential-pressure sensor + pitot on I2C (D4 SDA / D5 SCL), headwind component only
 - **Power:**
   - 1S 3.7 V LiPo, 400–500 mAh, with protection circuit, JST-PH pigtail soldered to the BAT pads
   - Inline slide switch (SS12D00G3) on battery +; **switch must be ON to charge**
@@ -98,6 +98,23 @@ test-vectors/      shared example packets + expected decoded values
 - **Chosen location: rear swing arm near the axle.** Rigid printed ASA clamp (no zip ties/foam), sealed enclosure, strain relief on all leads, secured LiPo
 - Expect drivetrain noise (chain slap, derailleur, freehub); validate with coasting vs pedaling runs
 - Later: Cruzbike Q45. Roughness is **not comparable across bikes** without the setup factor (see model)
+- Mount position matters even on one bike: moving the sensor from ~2 in to ~3.75 in forward of the rear axle (Dec 2026, new removable mount) lowered readings by roughly 5–15% at equal speed. Record every mount change as a new setup (see below).
+
+## Setup tracking and device identity (planned)
+
+The setup factor `k_b` in the gold model can only be estimated if every ride is tied to the setup it was ridden on and the sensor that measured it. None of this exists yet; today setups live in notes.
+
+- **Setup database:** effective-dated records (a change starts a new version; past rides keep pointing at the version they were ridden on, so edits never rewrite history). Each setup records:
+  - Bike (matched to the Garmin Connect gear assignment)
+  - Per wheel: diameter, tire model, tire width, pressure
+  - Suspension settings, where the bike has them
+  - Sensor: hardware ID (the board's unique ID, see below), mount design, mount location (component and distance from the axle), and installed orientation
+  - Free-text notes
+- **Linking rides to setups:** the pipeline attaches a setup ID to each activity from its start time, bike, and the sensor ID recorded in the FIT file.
+- **Front end for editing setups:** a page for creating bikes, sensors and setups and editing their details, showing the history of each bike and which rides used which setup.
+- **Phone app for quick changes:** records one change in a few taps right before a ride, for example tire pressure after pumping, effective from that moment. It replaces parsing overrides such as `psi 35/40` from the activity description. Decide between a native app and a mobile web page (PWA) on the phone's home screen; the latter reuses the front end.
+- **Firmware: self-reported installation direction.** At rest the accelerometer sees only gravity, so the sensor can work out which of its axes points down and report its mounting orientation. This lets the pipeline confirm the setup's recorded orientation, notice when a mount has rotated or slipped, and later weight the vertical axis (see Component 1) without a fixed assumption about how the board is mounted.
+- **Firmware: device information.** Report the firmware version, the board's unique ID (the nRF52840's factory-programmed 64-bit device ID), and the battery state of charge. State of charge can only be estimated from the LiPo voltage (read through the XIAO's battery divider; see the pin-handling warning under Power), so report the voltage and treat the percentage as approximate; also report whether it is charging, if the charger status pin allows. Leaning toward the standard BLE Device Information (0x180A) and Battery (0x180F) services, read once at connect rather than added to the 1 Hz packet. The Connect IQ field writes them as session-level developer fields, so every FIT file records which sensor and firmware produced it. Document the transport in `docs/packet-spec.md`, which remains the only definition of the BLE contract.
 
 ## Component 3: Pipeline (`pipeline/`)
 
@@ -126,9 +143,9 @@ The local prototype in `pipeline/process_activity.py` reads an unchanged FIT fil
 - Parse with `fitdecode` into per-second tables
 - **Idempotent:** keyed on activity ID + content hash; reprocessing is safe
 - **Setup metadata:**
-  - `setups` table, slowly changing (effective date ranges): bike, wheels, tire model, tire width, default pressures
-  - Bike per activity from **Garmin Connect gear assignment**
-  - **Per-ride overrides** parsed from the activity description, e.g. `psi 35/40`
+  - Setup per activity from the setup database (see Setup tracking and device identity): effective-dated bike, wheel, tire, pressure, and sensor mount details
+  - Bike per activity from **Garmin Connect gear assignment**; sensor from the hardware ID recorded in the FIT file
+  - **Quick per-ride changes** (e.g. pressure right before a ride) from the phone app; until it exists, overrides parsed from the activity description, e.g. `psi 35/40`
 - **Map matching:** Valhalla map matching to OpenStreetMap; split ways into fixed **50–100 m segments**, **direction-aware**
   - **Segments come from the map, never from rides.** `pipeline/network.py` builds a versioned segmentation from the same OSM extract Valhalla uses. It reads every routable `highway=*` way and joins ways end to end into *strokes*: at each node, way ends are paired by smallest deflection angle (≤ 45°), best pairs first, so short ways such as bridges and crossings join the trail or road they continue, while T-junction stems, sharp turns, and ways passing through a node do not. Each stroke is cut into `round(length / 75 m)` equal segments, and each segment exists in both directions of travel. Segment ID: `<stroke id>:<index>:<f|r>`, where the stroke ID is its lowest OSM way ID.
   - Why: Valhalla splits roads at every junction, so many edges are a few metres long, too short to hold enough 1 Hz samples (5–8 m apart at riding speed) for a stable per-pass median; on the test route 17 of 41 OSM ways are under 50 m, mostly bridges. An earlier prototype merged edges based on which ways rides had continued along. That coupled rides together (adding a ride could renumber segments far away) and degraded as rides accumulated, since every observed turn or mismatch split a chain. Map-derived segments make each location's segment a function of the map version alone.
@@ -160,6 +177,9 @@ ln RMS_i = r_s + k_b + α · ln v_i + e_i
 - **Spot detection (later):** flag individual 1 Hz samples well above their segment's typical level (e.g. a robust z-score against the segment's normalized roughness at that speed), and place each at its matched point from `matched_records.csv` rather than at segment grain. Cluster flags that recur at the same place across rides to find persistent features such as rough road crossings, broken joints, or bridge decks; show them as point markers on the heat map.
 
 - **Heat map:** PostGIS → vector tiles (Martin or pg_tileserv) → MapLibre page; color = roughness, opacity = confidence
+  - **Public front end (Phase 5):** the heat map published as a read-only public web page. It shows only per-segment normalized roughness from the gold model, never ride traces, timestamps, speeds, or per-ride impact markers, which would reveal where and when the rider rides.
+    - **Required: remove the home area.** Rides start and end at home, so segments within a radius of home (and any other private places) are left out of everything public. Remove them on the server, before tiles or page data are built: hiding them in the browser would still send them. The location and radius live in private configuration (a secret or a gitignored file), never in this repo, which is public. Garmin's own privacy zones do not apply here, because the pipeline reads the full FIT file.
+    - Still to decide: a minimum number of passes before a segment is shown, hosting (the cluster behind Cloudflare, or static tiles), and whether the setup editor stays private behind a login.
   - Prototype now: `pipeline/heatmap.py` writes a static Leaflet page from local segment passes, with a provisional speed-only normalization (no setup term yet). It is the stand-in until the gold model and PostGIS exist.
 - **Energy model:** `Crr_eff = Crr_smooth + c · normalized_roughness`; calibrate `c` with virtual-elevation (Chung) estimates where power data exists
 - **Wind direction optimizer:** Open-Meteo hourly forecast + power model, simulate both loop directions with time-dependent wind; calibrate forecast 10 m wind to measured riding-height wind
@@ -168,13 +188,15 @@ ln RMS_i = r_s + k_b + α · ln v_i + e_i
 
 | Phase | Goal | Status |
 |---|---|---|
-| 0 | Custom data field on Edge 1050 writes a FIT developer field | ✅ Done |
-| 1 | XIAO sends a counter over BLE → appears in FIT | Hardware ordered |
-| 2 | Vibration band RMS from onboard IMU, mounted on Dumont | |
-| 3 | Pipeline: ingest, map matching, segment model, heat map | |
-| 4 | Wind v1: SDP810 pitot (headwind component) | |
-| 5 | Wind v2: Calypso ultrasonic via dual-role BLE | |
-| 6 | Wind-aware loop direction optimizer | |
+| 0 | Custom data field on Edge 1050 writes a FIT developer field | ✅ Done (Dec 6, 2026) |
+| 1 | XIAO sends values over BLE → appear in FIT | ✅ Done (Dec 6–9): synthetic values first; advertising restarts after a disconnect; missing values recorded as FIT invalid |
+| 2 | Vibration band RMS from onboard IMU, mounted on Dumont | ✅ Done (Dec 9–11): IMU RMS, FIFO batching, status LED, then Packet v1 (low/high bands, peak, clipped flag, sequence number); mounted rides Dec 10 (strapped) and Dec 11 (removable mount) |
+| 3 | Pipeline: ingest, map matching, segment model, heat map | 🟡 In progress: local ingest, Valhalla map matching, map-derived segments, and a prototype heat map (speed-only normalization, clipped-impact markers) work. Still to do: the gold model with the setup term, Garmin Connect polling, persistence (see TODO), cluster deployment |
+| 4 | Setup tracking and device identity: setup database, editing front end, phone app for quick changes, firmware reporting orientation, version, board ID, battery | Planned (see Setup tracking and device identity) |
+| 5 | Public front end: read-only roughness map on the web | Planned (see Heat map under Stage 3) |
+| 6 | Wind v1: SDP810 pitot (headwind component) | |
+| 7 | Wind v2: Calypso ultrasonic via dual-role BLE | |
+| 8 | Wind-aware loop direction optimizer | |
 
 ## Development workflow
 
@@ -187,8 +209,8 @@ ln RMS_i = r_s + k_b + α · ln v_i + e_i
 ## Open questions
 
 - Persistence for bronze, silver, and gold layers: Cloudflare R2 vs GCS, and object storage vs PostGIS per layer (see the TODO under Deployment architecture)
-
-- Target Packet v1 service / characteristic UUIDs (generate with `uuidgen`); the current prototype UUIDs are documented in `docs/packet-spec.md`
 - Final vibration band edges and sample rate (provisional values in packet spec)
 - Whether Calypso documents its BLE protocol (check before buying)
 - Power meter availability per bike (affects energy-model calibration)
+- Phone app for setup changes: native app or mobile web page (PWA)
+- Whether the XIAO's battery voltage reading is accurate enough for a useful state of charge
