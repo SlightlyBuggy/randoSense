@@ -4,7 +4,8 @@
 Reads ``silver_records.csv`` from a ``process_activity`` run directory and writes, next to it:
 
 - ``matched_records.csv``: one row per GPS record with its matched Valhalla edge, speed,
-  vibration values, packet sequence number, peak acceleration, and clipped flag
+  vibration values, Edge temperature, packet sequence number, peak acceleration, and clipped
+  flag
 - ``matched_edges.csv``: the ordered Valhalla edges of the matched path, including edges that
   no GPS record landed on
 - ``map_match.json``: parameters, Valhalla version/tileset, and counts
@@ -32,7 +33,7 @@ from pipeline.process_activity import format_utc_timestamp, parse_utc_timestamp
 
 DEFAULT_VALHALLA_URL = "http://localhost:8002"
 # Bump when matched_records.csv, matched_edges.csv, or map_match.json change shape.
-SUMMARY_SCHEMA_VERSION = 4
+SUMMARY_SCHEMA_VERSION = 5
 # A time gap longer than this ends a map-matching chunk; passes never span chunks.
 MAX_GAP_S = 30.0
 # Valhalla's default trace limit is 16000 points; stay well below it.
@@ -42,9 +43,10 @@ VIBRATION_COLUMNS = (
     "vib_rms_high_g",
     "randoSense_vibration_rms_mg",
 )
-# Other sensor columns copied from silver unchanged, so later steps can drop repeated packets
-# and mark impacts.
+# Other columns copied from silver unchanged, so later steps can drop repeated packets, mark
+# impacts, and correct for temperature.
 PASSTHROUGH_COLUMNS = (
+    "temperature_c",
     "packet_seq",
     "peak_accel_g",
     "imu_clipped",

@@ -29,7 +29,7 @@ from pipeline.map_match import VIBRATION_COLUMNS, optional_float
 from pipeline.network import Network, NetworkStroke, sha256_file
 
 # Bump when segment_passes.csv or segment_passes.json change shape.
-SUMMARY_SCHEMA_VERSION = 2
+SUMMARY_SCHEMA_VERSION = 3
 # Points slower than this are treated as stopped and excluded from pass statistics.
 MIN_MOVING_SPEED_M_S = 1.0
 # A matched point farther than this from its OSM way means Valhalla and the network disagree
@@ -57,6 +57,7 @@ PASS_COLUMNS = (
     "moving_point_count",
     "segment_coverage",
     "mean_log_speed",
+    "mean_temperature_c",
     *(f"median_log_{column}" for column in MEASURE_COLUMNS),
     "packet_count",
     "max_peak_accel_g",
@@ -72,6 +73,7 @@ class PlacedPoint:
     position_m: float
     speed_m_s: float | None
     vibration: dict[str, float | None]
+    temperature_c: float | None = None
     peak_accel_g: float | None = None
     clipped: bool = False
     # True when this record repeats the previous record's packet (same sequence number). The
@@ -134,6 +136,7 @@ def place_records(
                 vibration=with_total(
                     {column: optional_float(record.get(column)) for column in VIBRATION_COLUMNS}
                 ),
+                temperature_c=optional_float(record.get("temperature_c")),
                 peak_accel_g=optional_float(record.get("peak_accel_g")),
                 clipped=record.get("imu_clipped") == "True",
                 repeat=repeat,
@@ -259,6 +262,8 @@ def pass_row(network_version: str, activity_id: str, segment_pass: SegmentPass) 
             else None
         ),
     }
+    temperatures = [point.temperature_c for point in moving if point.temperature_c is not None]
+    row["mean_temperature_c"] = statistics.fmean(temperatures) if temperatures else None
     packets = [point for point in moving if not point.repeat]
     for column in MEASURE_COLUMNS:
         row[f"median_log_{column}"] = median_log(point.vibration[column] for point in packets)

@@ -13,8 +13,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from pipeline.heatmap import (  # noqa: E402
     REFERENCE_SPEED_M_S,
+    REFERENCE_TEMPERATURE_C,
     build_map,
     fit_speed_exponent,
+    normalized_log,
     offset_right,
     roughness_class,
     slice_polyline,
@@ -25,9 +27,18 @@ from pipeline.segments import PASS_COLUMNS  # noqa: E402
 from pipeline.tests.test_network import DEG_M, osm_xml  # noqa: E402
 
 
-def make_pass(stroke: int, index: int, direction: str, speed: float, value_mg: float) -> dict:
+def make_pass(
+    stroke: int,
+    index: int,
+    direction: str,
+    speed: float,
+    value_mg: float,
+    temperature: float | None = None,
+    activity: str = "ride",
+) -> dict:
     return {
-        "activity_id": "ride",
+        "activity_id": activity,
+        "temperature_c": temperature,
         "segment_id": f"{stroke}:{index}:{direction}",
         "stroke_id": stroke,
         "segment_index": index,
@@ -52,6 +63,34 @@ class SpeedFitTests(unittest.TestCase):
         fit = fit_speed_exponent(passes)
         self.assertEqual(fit.method, "within-location")
         self.assertEqual(fit.group_count, 12)
+        self.assertAlmostEqual(fit.exponent, 0.7, places=6)
+
+    def test_fits_temperature_alongside_speed(self) -> None:
+        # Three rides at 5, 12 and 20 °C over the same 12 locations; value follows speed^0.8 and
+        # falls 1% per °C. Speeds vary independently of temperature.
+        passes = []
+        for ride, temperature in (("a", 5.0), ("b", 12.0), ("c", 20.0)):
+            for i in range(12):
+                speed = 5.0 + ((i * 7 + len(ride) + int(temperature)) % 5)
+                value = 400 * (1 + i) * speed**0.8 * math.exp(-0.01 * temperature)
+                passes.append(make_pass(10, i, "f", speed, value, temperature, ride))
+        fit = fit_speed_exponent(passes)
+        self.assertEqual(fit.method, "within-location")
+        self.assertAlmostEqual(fit.exponent, 0.8, places=6)
+        self.assertAlmostEqual(fit.temperature_coef, -0.01, places=6)
+        moved = normalized_log(passes[0], fit)
+        expected = math.log(400 * REFERENCE_SPEED_M_S**0.8 * math.exp(-0.01 * REFERENCE_TEMPERATURE_C))
+        self.assertAlmostEqual(moved, expected, places=6)
+
+    def test_leaves_temperature_out_with_too_few_rides(self) -> None:
+        # Two rides 6 °C apart: any day-to-day difference would be blamed on temperature.
+        passes = []
+        for ride, temperature in (("a", 11.0), ("b", 17.0)):
+            for i in range(12):
+                speed = 5.0 + (i % 3) + (1.5 if ride == "b" else 0.0)
+                passes.append(make_pass(10, i, "f", speed, 300 * (1 + i) * speed**0.7, temperature, ride))
+        fit = fit_speed_exponent(passes)
+        self.assertIsNone(fit.temperature_coef)
         self.assertAlmostEqual(fit.exponent, 0.7, places=6)
 
     def test_falls_back_to_pooled_without_repeats(self) -> None:

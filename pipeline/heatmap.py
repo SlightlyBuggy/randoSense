@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Draw a roughness map from segment passes: one line per segment and direction, coloured by
-Packet v1 vibration RMS normalized to a reference speed, with dots where the IMU clipped.
+Packet v1 vibration RMS normalized to a reference speed (and temperature, once rides cover
+enough of a range), with dots where the IMU clipped.
 
 A provisional stand-in for the gold model in ``docs/DESIGN.md``: there is one setup so far, so
 the setup term is left out, and the speed exponent is fitted from the passes given. Each pass's
@@ -29,8 +30,9 @@ from typing import Any
 
 from pipeline.network import EARTH_RADIUS_M, Network, polyline_lengths, step_m
 
-# DESIGN.md's reference speed for normalized roughness: 15 mph.
+# DESIGN.md's reference conditions for normalized roughness: 15 mph and 20 °C.
 REFERENCE_SPEED_M_S = 6.7056
+REFERENCE_TEMPERATURE_C = 20.0
 # The Packet v1 measure each --band choice maps (segment_passes.csv columns, in g). Rides
 # recorded before Packet v1 have none of them and add nothing to the map.
 BANDS = {
@@ -46,6 +48,11 @@ MIN_MOVING_POINTS = 3
 # The exponent is fitted within locations ridden more than once (either direction) when there
 # are at least this many; otherwise it falls back to a pooled fit across all passes.
 MIN_WITHIN_GROUPS = 10
+# Temperature (the Edge's reading) enters the fit only once the passes come from enough rides
+# over a wide enough range. With fewer, a temperature term would just absorb whatever else
+# differed between the days.
+MIN_TEMPERATURE_ACTIVITIES = 3
+MIN_TEMPERATURE_SPAN_C = 8.0
 # Class bounds in mg at the reference speed (provisional, fixed so maps stay comparable across
 # rides; they spread the first Packet v1 ride's combined-band values over all six classes), and
 # one colour per class, cool for smooth and warm for rough. The colours are the stops
@@ -63,6 +70,8 @@ class SpeedFit:
     method: str  # "within-location", "pooled", or "none"
     pass_count: int
     group_count: int
+    # Change in ln RMS per °C, or None when temperature was not fitted.
+    temperature_coef: float | None = None
 
 
 def load_passes(
@@ -94,6 +103,11 @@ def load_passes(
                         "direction": row["direction"],
                         "start_timestamp": row["start_timestamp"],
                         "log_speed": float(row["mean_log_speed"]),
+                        "temperature_c": (
+                            float(row["mean_temperature_c"])
+                            if row.get("mean_temperature_c")
+                            else None
+                        ),
                         "log_value": float(row[value_column]) + LOG_G_TO_MG,
                     }
                 )
@@ -128,44 +142,81 @@ def load_impacts(run_directories: Sequence[Path]) -> list[dict[str, Any]]:
     return impacts
 
 
-def _slope(points: Sequence[tuple[float, float]]) -> float | None:
-    sxx = sum(x * x for x, _ in points)
-    if sxx <= 1e-12:
-        return None
-    return sum(x * y for x, y in points) / sxx
+def _least_squares(rows: Sequence[tuple[Sequence[float], float]]) -> list[float] | None:
+    """Coefficients of y on already-centred x columns (no intercept), or None if singular."""
+    k = len(rows[0][0])
+    xtx = [[sum(x[i] * x[j] for x, _ in rows) for j in range(k)] for i in range(k)]
+    xty = [sum(x[i] * y for x, y in rows) for i in range(k)]
+    # Gauss-Jordan elimination with partial pivoting; k is 1 or 2.
+    m = [row + [b] for row, b in zip(xtx, xty)]
+    for col in range(k):
+        pivot = max(range(col, k), key=lambda r: abs(m[r][col]))
+        if abs(m[pivot][col]) <= 1e-12:
+            return None
+        m[col], m[pivot] = m[pivot], m[col]
+        for r in range(k):
+            if r != col:
+                factor = m[r][col] / m[col][col]
+                m[r] = [a - factor * b for a, b in zip(m[r], m[col])]
+    return [m[i][k] / m[i][i] for i in range(k)]
+
+
+def _centred(group: Sequence[dict[str, Any]], use_temperature: bool):
+    def xs(p: dict[str, Any]) -> list[float]:
+        return [p["log_speed"], p["temperature_c"]] if use_temperature else [p["log_speed"]]
+
+    means = [statistics.fmean(col) for col in zip(*(xs(p) for p in group))]
+    my = statistics.fmean(p["log_value"] for p in group)
+    return [([v - m for v, m in zip(xs(p), means)], p["log_value"] - my) for p in group]
+
+
+def temperature_usable(passes: Sequence[dict[str, Any]]) -> bool:
+    with_temperature = [p for p in passes if p.get("temperature_c") is not None]
+    if len({p["activity_id"] for p in with_temperature}) < MIN_TEMPERATURE_ACTIVITIES:
+        return False
+    temperatures = [p["temperature_c"] for p in with_temperature]
+    return max(temperatures) - min(temperatures) >= MIN_TEMPERATURE_SPAN_C
 
 
 def fit_speed_exponent(passes: Sequence[dict[str, Any]]) -> SpeedFit:
-    """Fit ln value = location effect + exponent · ln speed.
+    """Fit ln value = location effect + exponent · ln speed [+ coef · temperature].
 
     A location is a segment regardless of direction, so out-and-back rides pair up. Comparing
     passes at the same place keeps rough roads that happen to be ridden slowly from biasing the
-    exponent; with too few repeated locations, it falls back to one pooled regression.
+    exponent; with too few repeated locations, it falls back to one pooled regression. The
+    temperature term is included only when ``temperature_usable`` allows it, and then only
+    passes with a temperature take part in the fit.
     """
+    use_temperature = temperature_usable(passes)
+    if use_temperature:
+        passes = [p for p in passes if p.get("temperature_c") is not None]
+
+    def result(coefs: list[float], method: str, pass_count: int, group_count: int) -> SpeedFit:
+        coef = coefs[1] if use_temperature else None
+        return SpeedFit(coefs[0], method, pass_count, group_count, coef)
+
     groups: dict[tuple[int, int], list[dict[str, Any]]] = defaultdict(list)
     for p in passes:
         groups[(p["stroke_id"], p["segment_index"])].append(p)
     repeated = [g for g in groups.values() if len(g) >= 2]
     if len(repeated) >= MIN_WITHIN_GROUPS:
-        centred = []
-        for group in repeated:
-            mx = statistics.fmean(p["log_speed"] for p in group)
-            my = statistics.fmean(p["log_value"] for p in group)
-            centred.extend((p["log_speed"] - mx, p["log_value"] - my) for p in group)
-        slope = _slope(centred)
-        if slope is not None:
-            return SpeedFit(slope, "within-location", len(centred), len(repeated))
+        rows = [row for group in repeated for row in _centred(group, use_temperature)]
+        coefs = _least_squares(rows)
+        if coefs is not None:
+            return result(coefs, "within-location", len(rows), len(repeated))
     if len(passes) >= 2:
-        mx = statistics.fmean(p["log_speed"] for p in passes)
-        my = statistics.fmean(p["log_value"] for p in passes)
-        slope = _slope([(p["log_speed"] - mx, p["log_value"] - my) for p in passes])
-        if slope is not None:
-            return SpeedFit(slope, "pooled", len(passes), 0)
+        coefs = _least_squares(_centred(passes, use_temperature))
+        if coefs is not None:
+            return result(coefs, "pooled", len(passes), 0)
     return SpeedFit(0.0, "none", len(passes), 0)
 
 
-def normalized_log(p: dict[str, Any], exponent: float) -> float:
-    return p["log_value"] - exponent * (p["log_speed"] - math.log(REFERENCE_SPEED_M_S))
+def normalized_log(p: dict[str, Any], fit: SpeedFit) -> float:
+    """A pass's log value moved to the reference speed and, if fitted, reference temperature."""
+    value = p["log_value"] - fit.exponent * (p["log_speed"] - math.log(REFERENCE_SPEED_M_S))
+    if fit.temperature_coef is not None and p.get("temperature_c") is not None:
+        value -= fit.temperature_coef * (p["temperature_c"] - REFERENCE_TEMPERATURE_C)
+    return value
 
 
 # --- geometry ---------------------------------------------------------------------------------
@@ -292,7 +343,7 @@ def build_segments(
         if first["direction"] == "r":
             line.reverse()
         line = offset_right(line, DIRECTION_OFFSET_M)
-        value = math.exp(statistics.median(normalized_log(p, fit.exponent) for p in group))
+        value = math.exp(statistics.median(normalized_log(p, fit) for p in group))
         segments.append(
             {
                 "id": segment_id,
@@ -439,6 +490,15 @@ def render_page(
             else f"{fit.pass_count} passes, pooled"
         )
         fit_text = f"Speed exponent {fit.exponent:.2f} ({basis})."
+        if fit.temperature_coef is not None:
+            reference += f" and {REFERENCE_TEMPERATURE_C:.0f} °C"
+            percent = (math.exp(fit.temperature_coef) - 1) * 100
+            fit_text += f" Temperature effect {percent:+.1f}% per °C."
+        else:
+            fit_text += (
+                " Temperature not corrected (needs passes from at least "
+                f"{MIN_TEMPERATURE_ACTIVITIES} rides spanning {MIN_TEMPERATURE_SPAN_C:.0f} °C)."
+            )
     summary = (
         f"{len(segments)} segments from {len(activity_ids)} "
         f"activit{'y' if len(activity_ids) == 1 else 'ies'}. {fit_text}"
@@ -482,6 +542,7 @@ def build_map(
         "activity_ids": activity_ids,
         "speed_exponent": fit.exponent,
         "speed_fit": fit.method,
+        "temperature_coef": fit.temperature_coef,
         "impact_count": len(impacts),
     }
 
@@ -510,10 +571,12 @@ def main(argv: Iterable[str] | None = None) -> int:
         summary = build_map(network_path, args.run_directories, args.output, args.band)
     except (OSError, ValueError, KeyError) as error:
         parser.error(str(error))
+    coef = summary["temperature_coef"]
+    temperature = "not fitted" if coef is None else f"{(math.exp(coef) - 1) * 100:+.1f}% per °C"
     print(
         f"{args.output}: {summary['segment_count']} segments from {summary['pass_count']} passes, "
         f"speed exponent {summary['speed_exponent']:.2f} ({summary['speed_fit']}), "
-        f"{summary['impact_count']} clipped impacts"
+        f"temperature {temperature}, {summary['impact_count']} clipped impacts"
     )
     return 0
 

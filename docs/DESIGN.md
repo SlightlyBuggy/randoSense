@@ -162,12 +162,14 @@ Refit periodically / when new silver data arrives.
 Model (per pass *i*, segment *s*, setup *b*):
 
 ```
-ln RMS_i = r_s + k_b + α · ln v_i + e_i
+ln RMS_i = r_s + k_b + α · ln v_i + γ · (T_i − 20 °C) + e_i
 ```
 
-- `r_s` segment roughness, `k_b` setup transmissibility, `α` speed exponent — solved jointly
-- **Identifiability:** reference setup has `k = 0`; reference speed 15 mph
-- **Normalized roughness** = `exp(r_s) · 15^α` (g RMS the reference setup would read at 15 mph)
+- `r_s` segment roughness, `k_b` setup transmissibility, `α` speed exponent, `γ` temperature coefficient — solved jointly
+- **Temperature** `T_i` is the mean of the Edge's temperature over the pass's moving records. It stands in for tyre rubber temperature: cold rubber is stiffer and may pass more vibration (first two v1 rides: about 7% higher at ~6 °C colder, same mount and pressure). It is only a proxy: the Edge reads warm for its first minutes outside and in direct sun. Pressure is not affected in this setup, since the trike is stored at near-ambient temperature and pumped to the same pressure before each ride.
+- `γ` is fitted only once passes come from enough rides over a wide enough temperature range (prototype: 3 rides spanning 8 °C); with fewer, it would absorb every other day-to-day difference
+- **Identifiability:** reference setup has `k = 0`; reference speed 15 mph; reference temperature 20 °C
+- **Normalized roughness** = `exp(r_s) · 15^α` (g RMS the reference setup would read at 15 mph and 20 °C)
 - Later: `k_b = β0 + β1·ln(pressure) + β2·ln(tire width) + u_bike` to predict unseen setups
 - Robustness: mixed model with `r_s` as random effects (partial pooling for sparsely ridden segments), Huber loss for spikes, check residuals vs speed (spline if α not constant)
 - Output per segment: normalized roughness, standard error, pass count
@@ -180,7 +182,7 @@ ln RMS_i = r_s + k_b + α · ln v_i + e_i
   - **Public front end (Phase 5):** the heat map published as a read-only public web page. It shows only per-segment normalized roughness from the gold model, never ride traces, timestamps, speeds, or per-ride impact markers, which would reveal where and when the rider rides.
     - **Required: remove the home area.** Rides start and end at home, so segments within a radius of home (and any other private places) are left out of everything public. Remove them on the server, before tiles or page data are built: hiding them in the browser would still send them. The location and radius live in private configuration (a secret or a gitignored file), never in this repo, which is public. Garmin's own privacy zones do not apply here, because the pipeline reads the full FIT file.
     - Still to decide: a minimum number of passes before a segment is shown, hosting (the cluster behind Cloudflare, or static tiles), and whether the setup editor stays private behind a login.
-  - Prototype now: `pipeline/heatmap.py` writes a static Leaflet page from local segment passes, with a provisional speed-only normalization (no setup term yet). It is the stand-in until the gold model and PostGIS exist.
+  - Prototype now: `pipeline/heatmap.py` writes a static Leaflet page from local segment passes, with a provisional normalization for speed and, once rides cover enough of a range, temperature (no setup term yet). It is the stand-in until the gold model and PostGIS exist.
 - **Energy model:** `Crr_eff = Crr_smooth + c · normalized_roughness`; calibrate `c` with virtual-elevation (Chung) estimates where power data exists
 - **Wind direction optimizer:** Open-Meteo hourly forecast + power model, simulate both loop directions with time-dependent wind; calibrate forecast 10 m wind to measured riding-height wind
 
