@@ -100,6 +100,18 @@ Each migration is recorded with its checksum; an applied file is never edited, a
 
 Change setups through the SQL functions in `setup` (`set_pressure`, `mount_tire`, `mount_wheel`, `install_sensor`, `set_firmware`, `set_suspension`, `set_load`, ...): each ends the current record and starts the next in one transaction, and they only append. `setup.resolve_setup(bike, at)` returns a bike's whole setup at a moment as JSON, and `setup.sensor_bike_at(sensor, at)` which bike a sensor was on.
 
+`python -m pipeline.setup` is the command line for them (same connection settings; `--at` takes an ISO time, local if it has no zone, default now):
+
+```sh
+python -m pipeline.setup show dumont
+python -m pipeline.setup pressure dumont 60                  # every tire on the bike
+python -m pipeline.setup pressure dumont front=55 rear=60    # front covers both trike fronts
+python -m pipeline.setup mount-wheel "aeolus rear" dumont rear --at 2026-12-20T08:00
+python -m pipeline.setup install-sensor xiao-1 dumont --location "rear swing arm" --method "removable clamp" --axle-mm 95
+```
+
+`python -m pipeline.setup --help` lists every command (`add`, `mount-tire`, `remove-sensor`, `firmware`, `suspension`, `load`, ...).
+
 ## Tests
 
 ```sh
