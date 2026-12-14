@@ -1,0 +1,16 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Values.cluster.name }}-lan
+  annotations:
+    metallb.io/loadBalancerIPs: {{ .Values.service.loadBalancerIP }}
+spec:
+  type: LoadBalancer
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: 5432
+      protocol: TCP
+  selector:
+    cnpg.io/cluster: {{ .Values.cluster.name }}
+    cnpg.io/instanceRole: primary

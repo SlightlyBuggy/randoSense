@@ -1,0 +1,39 @@
+{{- $c := .Values.cluster -}}
+{{- $b := .Values.backup -}}
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: {{ $c.name }}
+spec:
+  instances: {{ $c.instances }}
+  imageName: {{ $c.image }}
+  affinity:
+    # Instances on different nodes: node-local storage means a node loss takes its replica.
+    podAntiAffinityType: required
+  storage:
+    size: {{ $c.storage }}
+  bootstrap:
+    initdb:
+      database: {{ $c.database }}
+      owner: {{ $c.owner }}
+      # postgis is not a trusted extension, so create it here as the superuser. The schema
+      # itself comes from migrations.
+      postInitApplicationSQL:
+        - CREATE EXTENSION IF NOT EXISTS postgis
+        - CREATE EXTENSION IF NOT EXISTS btree_gist
+  backup:
+    retentionPolicy: {{ $b.retentionPolicy | quote }}
+    barmanObjectStore:
+      destinationPath: s3://{{ $b.bucket }}/barman
+      endpointURL: {{ required "backup.endpointURL is required (https://<account id>.r2.cloudflarestorage.com)" $b.endpointURL | quote }}
+      s3Credentials:
+        accessKeyId:
+          name: {{ $b.secretName }}
+          key: access_key_id
+        secretAccessKey:
+          name: {{ $b.secretName }}
+          key: secret_access_key
+      wal:
+        compression: gzip
+      data:
+        compression: gzip

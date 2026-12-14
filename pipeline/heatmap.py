@@ -70,7 +70,7 @@ DIRECTION_OFFSET_M = 4.0
 # The only segment fields a public page carries. A whitelist, so a field added to the private
 # map later is not published by accident.
 PUBLIC_SEGMENT_FIELDS = ("id", "name", "value_mg", "class", "line")
-# Privacy rules for --public, kept outside the repo (the repo is public):
+# Privacy rules for --public, kept outside the repo (treat the repo as if it could be made public):
 # {"areas": [{"south": .., "west": .., "north": .., "east": ..}],   lat/lon rectangles
 #  "zones": [{"lat": .., "lon": .., "radius_m": ..}]}                circles
 # A rectangle covering a whole neighbourhood hides more than a circle around a house, whose

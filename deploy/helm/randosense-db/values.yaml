@@ -1,0 +1,27 @@
+cluster:
+  name: randosense-db
+  image: ghcr.io/cloudnative-pg/postgis:17-3.5
+  instances: 2
+  storage: 5Gi
+  database: randosense
+  owner: randosense
+
+# LAN access for the pipeline while it runs on a laptop (MetalLB pool, not autoassigned).
+service:
+  loadBalancerIP: 192.168.0.132
+
+backup:
+  bucket: randosense-db-backups
+  # https://<account id>.r2.cloudflarestorage.com. Required; supplied at deploy time (the homelab
+  # helmfile reads $RANDOSENSE_R2_ENDPOINT) so the account ID stays out of the public homelab repo.
+  endpointURL: ""
+  # Secret (created out of band) with keys access_key_id and secret_access_key, from an R2 API
+  # token with Object Read & Write on the backup bucket only.
+  secretName: randosense-db-backup-r2
+  retentionPolicy: 30d
+  # CNPG cron format has seconds first: daily base backup at 03:00.
+  baseBackupSchedule: "0 0 3 * * *"
+  # Logical dump, easy to inspect and restore by hand. Daily at 03:30.
+  dumpSchedule: "30 3 * * *"
+  dumpRetention: 60d
+  rcloneImage: rclone/rclone:1.68.2
