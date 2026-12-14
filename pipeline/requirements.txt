@@ -1,2 +1,3 @@
 fitdecode>=0.10
 osmium>=4.0
+psycopg[binary]>=3.2

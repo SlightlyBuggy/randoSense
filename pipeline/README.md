@@ -85,10 +85,33 @@ writes `pipeline/output/public/index.html`, the only page meant for the web. Eve
 
 `python -m pipeline.publish` uploads `pipeline/output/public/` to the R2 bucket the site is served from (credentials from `~/.config/randosense/cloudflare.env`; `--dry-run` to check). It refuses any page not built with `--public`. Hosting is described in `deploy/README.md`.
 
+## Database
+
+Setup tracking (bikes, wheels, tires, sensors, and how they were put together over time) lives in the `randosense-db` Postgres cluster (`deploy/README.md`). The schema is in `pipeline/db/migrations/`, numbered SQL files applied in order by:
+
+```sh
+export RANDOSENSE_DATABASE_URL="$(kubectl get secret -n default randosense-db-app -o jsonpath='{.data.uri}' \
+  | base64 -d | sed -E 's#@randosense-db-rw[^:/]*:#@192.168.0.132:#')?sslmode=require"
+python -m pipeline.db.migrate --status
+python -m pipeline.db.migrate
+```
+
+Each migration is recorded with its checksum; an applied file is never edited, and the runner refuses to continue if one was. Run migrations as the app user (`randosense`), which owns every object, so the nightly `pg_dump` can read them all.
+
+Change setups through the SQL functions in `setup` (`set_pressure`, `mount_tire`, `mount_wheel`, `install_sensor`, `set_firmware`, `set_suspension`, `set_load`, ...): each ends the current record and starts the next in one transaction, and they only append. `setup.resolve_setup(bike, at)` returns a bike's whole setup at a moment as JSON, and `setup.sensor_bike_at(sensor, at)` which bike a sensor was on.
+
 ## Tests
 
 ```sh
 python -m unittest discover -s pipeline/tests -v
+```
+
+The database tests run only when `RANDOSENSE_TEST_DATABASE_URL` points at a throwaway server where they may create and drop databases:
+
+```sh
+docker run -d --name rs-testdb -p 55432:5432 -e POSTGRES_PASSWORD=test postgres:17-alpine
+RANDOSENSE_TEST_DATABASE_URL=postgresql://postgres:test@localhost:55432/postgres \
+  python -m unittest discover -s pipeline/tests -v
 ```
 
 The shared machine-readable Packet v1 vectors are in `test-vectors/packet-v1.csv`.

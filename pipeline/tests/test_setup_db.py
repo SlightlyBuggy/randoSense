@@ -1,0 +1,232 @@
+"""Setup-tracking schema and functions, against a real Postgres.
+
+Skipped unless $RANDOSENSE_TEST_DATABASE_URL points at a server where the tests may create and
+drop databases, for example a throwaway container:
+
+    docker run -d --name rs-testdb -p 55432:5432 -e POSTGRES_PASSWORD=test postgres:17-alpine
+    export RANDOSENSE_TEST_DATABASE_URL=postgresql://postgres:test@localhost:55432/postgres
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+try:
+    import psycopg
+    from psycopg import errors
+    from psycopg.conninfo import conninfo_to_dict, make_conninfo
+except ImportError:  # pragma: no cover - psycopg is in requirements.txt
+    psycopg = None
+
+ADMIN_URL = os.environ.get("RANDOSENSE_TEST_DATABASE_URL")
+
+
+def ts(text: str) -> datetime:
+    return datetime.fromisoformat(text).replace(tzinfo=timezone.utc)
+
+
+@unittest.skipUnless(psycopg and ADMIN_URL, "set RANDOSENSE_TEST_DATABASE_URL to run database tests")
+class DatabaseTestCase(unittest.TestCase):
+    """Each test gets a fresh database with the migrations applied."""
+
+    def setUp(self) -> None:
+        from pipeline.db.migrate import migrate
+
+        self.db_name = f"rs_test_{uuid.uuid4().hex[:12]}"
+        with psycopg.connect(ADMIN_URL, autocommit=True) as admin:
+            admin.execute(f'CREATE DATABASE "{self.db_name}"')
+        params = conninfo_to_dict(ADMIN_URL)
+        params["dbname"] = self.db_name
+        self.url = make_conninfo(**params)
+        self.conn = psycopg.connect(self.url, autocommit=True)
+        self.applied = migrate(self.conn)
+
+    def tearDown(self) -> None:
+        self.conn.close()
+        with psycopg.connect(ADMIN_URL, autocommit=True) as admin:
+            admin.execute(f'DROP DATABASE IF EXISTS "{self.db_name}" WITH (FORCE)')
+
+    def sql(self, query: str, *params):
+        return self.conn.execute(query, params)
+
+    def one(self, query: str, *params):
+        return self.sql(query, *params).fetchone()[0]
+
+
+class MigrationTests(DatabaseTestCase):
+    def test_applies_once_and_then_is_up_to_date(self) -> None:
+        from pipeline.db.migrate import migrate
+
+        self.assertEqual(self.applied, ["0001_setup"])
+        self.assertEqual(migrate(self.conn), [])
+
+    def test_refuses_an_edited_migration(self) -> None:
+        from pipeline.db.migrate import MIGRATIONS_DIR, migrate
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            copy = Path(temp_dir)
+            for path in MIGRATIONS_DIR.glob("*.sql"):
+                shutil.copy(path, copy / path.name)
+            edited = copy / "0001_setup.sql"
+            edited.write_text(edited.read_text() + "\n-- edited\n")
+            with self.assertRaisesRegex(ValueError, "changed after it was applied"):
+                migrate(self.conn, copy)
+
+
+def build_dumont(test: DatabaseTestCase) -> None:
+    """The real setup so far: the Dumont trike, its wheels and tires, and the sensor's two mounts."""
+    test.sql("INSERT INTO setup.bikes (name) VALUES ('dumont'), ('q45')")
+    test.sql(
+        "INSERT INTO setup.wheels (name, etrto_bead_seat_mm) VALUES "
+        "('dumont front left', 406), ('dumont front right', 406), ('dumont rear', 559)"
+    )
+    test.sql(
+        "INSERT INTO setup.tires (name, model, nominal_width_mm) VALUES "
+        "('fl', 'Marathon Racer', 40), ('fr', 'Marathon Racer', 40), ('rear', 'Marathon Racer', 40)"
+    )
+    test.sql("INSERT INTO setup.sensors (name) VALUES ('xiao-1')")
+    start = ts("2026-12-01T00:00:00")
+    for wheel, position, tire in (
+        ("dumont front left", "front_left", "fl"),
+        ("dumont front right", "front_right", "fr"),
+        ("dumont rear", "rear", "rear"),
+    ):
+        test.sql("SELECT setup.mount_wheel(%s, 'dumont', %s, %s)", wheel, position, start)
+        test.sql("SELECT setup.mount_tire(%s, %s, %s)", tire, wheel, start)
+        test.sql("SELECT setup.set_pressure(%s, 60, %s)", tire, start)
+    test.sql(
+        "SELECT setup.install_sensor('xiao-1', 'dumont', 'rear swing arm', 'strap', 51, at_time => %s)",
+        ts("2026-12-10T12:00:00"),
+    )
+    test.sql(
+        "SELECT setup.install_sensor('xiao-1', 'dumont', 'rear swing arm', 'removable clamp', 95,"
+        " at_time => %s)",
+        ts("2026-12-11T12:00:00"),
+    )
+
+
+class SetupFunctionTests(DatabaseTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        build_dumont(self)
+
+    def resolve(self, bike: str, at: str) -> dict:
+        return self.one("SELECT setup.resolve_setup(%s, %s)", bike, ts(at))
+
+    def test_resolves_the_whole_setup_at_a_moment(self) -> None:
+        first = self.resolve("dumont", "2026-12-10T20:00:00")
+        self.assertEqual([w["position"] for w in first["wheels"]], ["front_left", "front_right", "rear"])
+        rear = first["wheels"][2]
+        self.assertEqual(rear["etrto_bead_seat_mm"], 559)
+        self.assertEqual(rear["tire"]["model"], "Marathon Racer")
+        self.assertEqual(rear["tire"]["pressure_psi"], 60)
+        self.assertEqual(first["sensors"][0]["mount_method"], "strap")
+        second = self.resolve("dumont", "2026-12-11T20:00:00")
+        self.assertEqual(second["sensors"][0]["mount_method"], "removable clamp")
+        self.assertEqual(second["sensors"][0]["axle_offset_mm"], 95)
+
+    def test_equal_setups_resolve_to_equal_json(self) -> None:
+        self.assertEqual(
+            self.resolve("dumont", "2026-12-12T20:00:00"), self.resolve("dumont", "2026-12-13T20:00:00")
+        )
+        self.assertNotEqual(
+            self.resolve("dumont", "2026-12-10T20:00:00"), self.resolve("dumont", "2026-12-11T20:00:00")
+        )
+
+    def test_before_anything_was_set_up(self) -> None:
+        empty = self.resolve("dumont", "2026-11-01T00:00:00")
+        self.assertEqual((empty["wheels"], empty["sensors"]), ([], []))
+        self.assertIsNone(self.one("SELECT setup.resolve_setup('no such bike', now())"))
+
+    def test_pressure_change_closes_the_previous_setting(self) -> None:
+        self.sql("SELECT setup.set_pressure('rear', 55, %s)", ts("2026-12-12T08:00:00"))
+        self.assertEqual(self.resolve("dumont", "2026-12-12T07:59:59")["wheels"][2]["tire"]["pressure_psi"], 60)
+        self.assertEqual(self.resolve("dumont", "2026-12-12T08:00:00")["wheels"][2]["tire"]["pressure_psi"], 55)
+        rows = self.sql(
+            "SELECT pressure_psi, valid_to FROM setup.tire_pressure tp JOIN setup.tires t ON t.id = tp.tire_id"
+            " WHERE t.name = 'rear' ORDER BY valid_from"
+        ).fetchall()
+        self.assertEqual(rows, [(60, ts("2026-12-12T08:00:00")), (55, None)])
+
+    def test_changes_are_append_only(self) -> None:
+        self.sql("SELECT setup.set_pressure('rear', 55, %s)", ts("2026-12-12T08:00:00"))
+        with self.assertRaisesRegex(errors.InvalidParameterValue, "already has a change"):
+            self.sql("SELECT setup.set_pressure('rear', 58, %s)", ts("2026-12-11T08:00:00"))
+        with self.assertRaisesRegex(errors.InvalidParameterValue, "already has a change"):
+            self.sql("SELECT setup.set_pressure('rear', 58, %s)", ts("2026-12-12T08:00:00"))  # same moment
+
+    def test_wheel_moves_to_another_bike(self) -> None:
+        self.sql("SELECT setup.mount_wheel('dumont rear', 'q45', 'rear', %s)", ts("2026-12-13T00:00:00"))
+        dumont = self.resolve("dumont", "2026-12-13T12:00:00")
+        q45 = self.resolve("q45", "2026-12-13T12:00:00")
+        self.assertEqual([w["position"] for w in dumont["wheels"]], ["front_left", "front_right"])
+        self.assertEqual(q45["wheels"][0]["wheel"], "dumont rear")
+        self.assertEqual(q45["wheels"][0]["tire"]["pressure_psi"], 60)  # the tire and its pressure came along
+
+    def test_new_wheel_replaces_the_one_in_that_position(self) -> None:
+        self.sql("INSERT INTO setup.wheels (name, etrto_bead_seat_mm) VALUES ('aeolus rear', 622)")
+        self.sql("SELECT setup.mount_wheel('aeolus rear', 'dumont', 'rear', %s)", ts("2026-12-13T00:00:00"))
+        rear = self.resolve("dumont", "2026-12-13T12:00:00")["wheels"][2]
+        self.assertEqual((rear["wheel"], rear["tire"]), ("aeolus rear", None))
+
+    def test_tire_moves_to_another_wheel(self) -> None:
+        self.sql("SELECT setup.mount_tire('fl', 'dumont front right', %s)", ts("2026-12-13T00:00:00"))
+        wheels = self.resolve("dumont", "2026-12-13T12:00:00")["wheels"]
+        self.assertIsNone(wheels[0]["tire"])  # front left lost its tire
+        self.assertEqual(wheels[1]["tire"]["name"], "fl")  # and fr was taken off front right
+
+    def test_sensor_bike_at(self) -> None:
+        self.assertEqual(self.one("SELECT setup.sensor_bike_at('xiao-1', %s)", ts("2026-12-12T00:00:00")), "dumont")
+        self.sql(
+            "SELECT setup.install_sensor('xiao-1', 'q45', 'rear dropout', 'clamp', at_time => %s)",
+            ts("2026-12-13T00:00:00"),
+        )
+        self.assertEqual(self.one("SELECT setup.sensor_bike_at('xiao-1', %s)", ts("2026-12-13T12:00:00")), "q45")
+        self.sql("SELECT setup.remove_sensor('xiao-1', %s)", ts("2026-12-14T00:00:00"))
+        self.assertIsNone(self.one("SELECT setup.sensor_bike_at('xiao-1', %s)", ts("2026-12-14T12:00:00")))
+
+    def test_suspension_firmware_and_load(self) -> None:
+        at = ts("2026-12-12T00:00:00")
+        self.sql("SELECT setup.set_suspension('dumont', 'rear shock', '120 psi', %s)", at)
+        self.sql("SELECT setup.set_firmware('xiao-1', 'v1.0.0', %s)", at)
+        self.sql("SELECT setup.set_load('dumont', 110, 'rider + bags', %s)", at)
+        setup = self.resolve("dumont", "2026-12-12T12:00:00")
+        self.assertEqual(setup["suspension"], {"rear shock": "120 psi"})
+        self.assertEqual(setup["sensors"][0]["firmware"], "v1.0.0")
+        self.assertEqual(setup["total_kg"], 110)
+
+    def test_unknown_names_are_refused(self) -> None:
+        with self.assertRaisesRegex(errors.NoDataFound, 'no tire named "nope"'):
+            self.sql("SELECT setup.set_pressure('nope', 60)")
+
+    def test_exclusion_constraints_block_impossible_states(self) -> None:
+        # Bypassing the functions: a second tire on a wheel that already has one.
+        self.sql("INSERT INTO setup.tires (name, model) VALUES ('spare', 'Marathon Racer')")
+        with self.assertRaises(errors.ExclusionViolation):
+            self.sql(
+                "INSERT INTO setup.tire_on_wheel (tire_id, wheel_id, valid_from)"
+                " SELECT t.id, w.id, %s FROM setup.tires t, setup.wheels w"
+                " WHERE t.name = 'spare' AND w.name = 'dumont rear'",
+                ts("2026-12-12T00:00:00"),
+            )
+        # The sensor on two bikes at once.
+        with self.assertRaises(errors.ExclusionViolation):
+            self.sql(
+                "INSERT INTO setup.sensor_install (sensor_id, bike_id, mount_location, mount_method, valid_from)"
+                " SELECT s.id, b.id, 'frame', 'tape', %s FROM setup.sensors s, setup.bikes b"
+                " WHERE s.name = 'xiao-1' AND b.name = 'q45'",
+                ts("2026-12-12T00:00:00"),
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()
