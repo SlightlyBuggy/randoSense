@@ -1,0 +1,34 @@
+replicaCount: 2
+
+nginx:
+  image: nginx:1.27-alpine
+
+# A sidecar pulls the private R2 bucket into a volume nginx serves; if R2 is unreachable the
+# pod keeps serving the last copy it pulled.
+sync:
+  image: rclone/rclone:1.68.2
+  bucket: randosense-web
+  intervalSeconds: 300
+  # Secret (created out of band, never committed) with keys access_key_id, secret_access_key
+  # and endpoint (https://<account id>.r2.cloudflarestorage.com), from an R2 API token scoped
+  # to the bucket (see deploy/README.md).
+  secretName: randosense-r2-read
+
+service:
+  type: ClusterIP
+  port: 80
+
+ingress:
+  enabled: true
+  className: traefik
+  annotations: {}
+  host: hunterandmarykate.org
+  path: /randosense
+
+resources:
+  nginx:
+    limits: {cpu: 100m, memory: 64Mi}
+    requests: {cpu: 10m, memory: 16Mi}
+  sync:
+    limits: {cpu: 200m, memory: 128Mi}
+    requests: {cpu: 10m, memory: 32Mi}

@@ -1,0 +1,121 @@
+{{- $sync := .Values.sync -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "randosense-map.fullname" . }}
+  labels:
+    {{- include "randosense-map.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "randosense-map.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "randosense-map.selectorLabels" . | nindent 8 }}
+      annotations:
+        checksum/nginx: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+    spec:
+      # keep replicas on separate nodes so one node loss doesn't take them all
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              {{- include "randosense-map.selectorLabels" . | nindent 14 }}
+      securityContext:
+        fsGroup: 65534
+      volumes:
+        - name: site
+          emptyDir: {}
+        - name: sync-tmp
+          emptyDir: {}
+        - name: nginx-conf
+          configMap:
+            name: {{ include "randosense-map.fullname" . }}-nginx
+      {{- define "randosense-map.syncEnv" }}
+        - name: RCLONE_CONFIG_R2_TYPE
+          value: s3
+        - name: RCLONE_CONFIG_R2_PROVIDER
+          value: Cloudflare
+        - name: RCLONE_CONFIG_R2_ACCESS_KEY_ID
+          valueFrom: {secretKeyRef: {name: {{ .secretName }}, key: access_key_id}}
+        - name: RCLONE_CONFIG_R2_SECRET_ACCESS_KEY
+          valueFrom: {secretKeyRef: {name: {{ .secretName }}, key: secret_access_key}}
+        - name: RCLONE_CONFIG_R2_ENDPOINT
+          valueFrom: {secretKeyRef: {name: {{ .secretName }}, key: endpoint}}
+        # The token can only read objects, not check or create the bucket.
+        - name: RCLONE_CONFIG_R2_NO_CHECK_BUCKET
+          value: "true"
+        - name: HOME
+          value: /tmp
+      {{- end }}
+      {{- define "randosense-map.syncSecurity" }}
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - name: site
+              mountPath: /data
+            - name: sync-tmp
+              mountPath: /tmp
+      {{- end }}
+      # Pull once before nginx starts, so a new pod never serves an empty site.
+      initContainers:
+        - name: initial-sync
+          image: {{ $sync.image }}
+          args: ["sync", "r2:{{ $sync.bucket }}", "/data", "--config", "/dev/null"]
+          env:
+            {{- include "randosense-map.syncEnv" $sync | indent 2 }}
+          {{- include "randosense-map.syncSecurity" . }}
+          resources:
+            {{- toYaml .Values.resources.sync | nindent 12 }}
+      containers:
+        - name: nginx
+          image: {{ .Values.nginx.image }}
+          # Give Traefik time to stop routing here before nginx exits, so rollouts drop no requests.
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sleep", "15"]
+          ports:
+            - name: http
+              containerPort: 80
+              protocol: TCP
+          volumeMounts:
+            - name: site
+              mountPath: /usr/share/nginx/html{{ .Values.ingress.path }}
+              readOnly: true
+            - name: nginx-conf
+              mountPath: /etc/nginx/conf.d
+              readOnly: true
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            initialDelaySeconds: 5
+            periodSeconds: 30
+          readinessProbe:
+            httpGet: {path: "{{ .Values.ingress.path }}/", port: http}
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          resources:
+            {{- toYaml .Values.resources.nginx | nindent 12 }}
+        - name: sync
+          image: {{ $sync.image }}
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              while true; do
+                sleep {{ $sync.intervalSeconds }}
+                rclone sync "r2:{{ $sync.bucket }}" /data --config /dev/null || echo "sync failed; keeping the last copy"
+              done
+          env:
+            {{- include "randosense-map.syncEnv" $sync | indent 2 }}
+          {{- include "randosense-map.syncSecurity" . }}
+          resources:
+            {{- toYaml .Values.resources.sync | nindent 12 }}

@@ -68,6 +68,23 @@ python -m pipeline.heatmap pipeline/output/<activity-id>-<hash> ... [--band tota
 
 Each segment is drawn per direction, offset to the right of travel, and coloured by Packet v1 vibration RMS normalized to 15 mph (24 km/h): both bands combined by default, or one band with `--band`. Rides recorded before Packet v1 add nothing to the map. Places where the IMU clipped at ±16 g are marked with dots, which the sidebar can hide. This is a provisional stand-in for the gold model in `docs/DESIGN.md`: there is only one setup so far, and the speed exponent is fitted from the given passes. It compares passes at the same location (either direction) when at least 10 locations were ridden more than once, and otherwise uses a pooled fit. Temperature (the Edge's reading, averaged over each pass) joins the fit as a second term, normalized to 20 °C, once the passes come from at least 3 rides spanning 8 °C; with fewer, it is left out, since it would absorb any other difference between the days. A segment's value is the median over its passes; passes covering under half the segment or with fewer than 3 moving points are left out. The colour classes are fixed in mg so maps stay comparable across rides. The page loads Leaflet and an Esri basemap from the web and embeds ride locations, so it stays under `pipeline/output/`.
 
+### Public map
+
+```sh
+python -m pipeline.heatmap pipeline/output/<activity-id>-<hash> ... --public
+```
+
+writes `pipeline/output/public/index.html`, the only page meant for the web. Every segment that touches a privacy area or zone is left out before the page is built (not hidden in the browser), and the rest keep only their geometry, name, and normalized roughness: no timestamps, speeds, pass or ride counts, or impact markers. The rules come from `~/.config/randosense/privacy.json` (or `--privacy`, or `$RANDOSENSE_PRIVACY`), which stays outside the repo:
+
+```json
+{"areas": [{"south": 0.0, "west": 0.0, "north": 0.01, "east": 0.01}],
+ "zones": [{"lat": 0.0, "lon": 0.0, "radius_m": 800}]}
+```
+
+`areas` are latitude/longitude rectangles; `zones` are circles. Prefer an area covering the whole neighbourhood, bounded by main roads: as rides accumulate, the gaps left by a circle outline it, and its centre gives the house away. The build refuses to run if the file is missing, malformed, or has neither.
+
+`python -m pipeline.publish` uploads `pipeline/output/public/` to the R2 bucket the site is served from (credentials from `~/.config/randosense/cloudflare.env`; `--dry-run` to check). It refuses any page not built with `--public`. Hosting is described in `deploy/README.md`.
+
 ## Tests
 
 ```sh

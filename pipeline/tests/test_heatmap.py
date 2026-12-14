@@ -16,6 +16,13 @@ from pipeline.heatmap import (  # noqa: E402
     REFERENCE_TEMPERATURE_C,
     build_map,
     fit_speed_exponent,
+    PUBLIC_SEGMENT_FIELDS,
+    PrivacyArea,
+    PrivacyRules,
+    PrivacyZone,
+    distance_to_polyline_m,
+    load_privacy_rules,
+    touches_area,
     normalized_log,
     offset_right,
     roughness_class,
@@ -192,6 +199,28 @@ class BuildMapTests(unittest.TestCase):
             self.assertAlmostEqual(min(lons_m), 0, delta=0.5)
             self.assertAlmostEqual(max(lons_m), 69.5, delta=1.0)
 
+            # The public page: a 30 m zone at the west end of the way withholds segment 0 (both
+            # directions) and keeps segment 1, which starts ~69.5 m away.
+            public_output = root / "public" / "index.html"
+            rules = PrivacyRules(zones=(PrivacyZone(0.0, 0.0, 30.0),))
+            summary = build_map(network_path, [run], public_output, privacy=rules)
+            self.assertTrue(summary["public"])
+            self.assertEqual(summary["segment_count"], 1)
+            self.assertEqual(summary["withheld_segment_count"], 2)
+            page = public_output.read_text(encoding="utf-8")
+            data = json.loads(re.search(r"const DATA = (.*);\n", page).group(1))
+            self.assertTrue(data["public"])
+            self.assertEqual(data["impacts"], [])
+            [segment] = data["segments"]
+            self.assertEqual(segment["id"], "10:1:f")
+            self.assertEqual(set(segment), set(PUBLIC_SEGMENT_FIELDS))
+            self.assertNotIn("2026-12-10", page)
+            self.assertNotIn("activit", page.split("const DATA")[0].split("<aside>")[1])
+
+    def test_public_map_refuses_empty_privacy_zones(self) -> None:
+        with self.assertRaises(ValueError):
+            build_map(Path("unused.sqlite"), [], Path("unused.html"), privacy=PrivacyRules())
+
     def test_rejects_passes_from_another_network_version(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
@@ -212,3 +241,42 @@ class BuildMapTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PrivacyTests(unittest.TestCase):
+    def test_distance_to_polyline_uses_closest_point_on_a_leg(self) -> None:
+        zone = PrivacyZone(0.0, 0.0, 10.0)
+        # A leg running east 100 m north of the zone centre, from 500 m west to 500 m east.
+        north = 100 / DEG_M
+        line = [[north, -500 / DEG_M], [north, 500 / DEG_M]]
+        self.assertAlmostEqual(distance_to_polyline_m(zone, line), 100.0, delta=0.5)
+
+    def test_area_catches_vertices_and_legs_that_cross_it(self) -> None:
+        area = PrivacyArea(south=1.0, west=1.0, north=2.0, east=2.0)
+        self.assertTrue(touches_area(area, [[1.5, 1.5], [3.0, 3.0]]))  # starts inside
+        self.assertTrue(touches_area(area, [[1.5, 0.0], [1.5, 3.0]]))  # passes straight through
+        self.assertTrue(touches_area(area, [[0.0, 0.5], [2.5, 3.0]]))  # cuts a corner region
+        self.assertFalse(touches_area(area, [[0.0, 0.0], [0.5, 3.0]]))  # passes south of it
+        self.assertFalse(touches_area(area, [[0.0, 2.5], [3.0, 5.5]]))  # diagonal, misses the corner
+
+    def test_load_privacy_rules_validates_and_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "privacy.json"
+            with self.assertRaises(ValueError):
+                load_privacy_rules(path)  # missing
+            for bad in ("not json", "[]", "{}", '{"zones": [], "areas": []}',
+                        '{"zones": [{"lat": 1, "lon": 2}]}',
+                        '{"zones": [{"lat": 91, "lon": 2, "radius_m": 500}]}',
+                        '{"areas": [{"south": 2, "west": 1, "north": 1, "east": 2}]}'):
+                path.write_text(bad, encoding="utf-8")
+                with self.assertRaises(ValueError, msg=bad):
+                    load_privacy_rules(path)
+            path.write_text(
+                '{"areas": [{"south": 1, "west": -3, "north": 2, "east": -2}],'
+                ' "zones": [{"lat": 1.5, "lon": -2.5, "radius_m": 800}]}',
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                load_privacy_rules(path),
+                PrivacyRules((PrivacyArea(1.0, -3.0, 2.0, -2.0),), (PrivacyZone(1.5, -2.5, 800.0),)),
+            )

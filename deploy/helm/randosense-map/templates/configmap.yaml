@@ -1,0 +1,41 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "randosense-map.fullname" . }}-nginx
+  labels:
+    {{- include "randosense-map.labels" . | nindent 4 }}
+data:
+  default.conf: |
+    server {
+        listen 80;
+        server_name _;
+        root /usr/share/nginx/html;
+        # Traefik and Cloudflare terminate TLS; keep redirects relative so they stay on https.
+        absolute_redirect off;
+
+        gzip on;
+        gzip_vary on;
+        gzip_types text/plain text/css application/javascript application/json;
+
+        add_header X-Frame-Options SAMEORIGIN always;
+        add_header X-Content-Type-Options nosniff always;
+        add_header Referrer-Policy strict-origin-when-cross-origin always;
+
+        # Liveness: nginx itself, independent of whether the bucket has been pulled yet.
+        location = /healthz {
+            access_log off;
+            return 200 "ok\n";
+        }
+
+        location = {{ .Values.ingress.path }} {
+            return 301 {{ .Values.ingress.path }}/;
+        }
+
+        location {{ .Values.ingress.path }}/ {
+            try_files $uri $uri/ =404;
+            add_header Cache-Control "public, max-age=300" always;
+            add_header X-Frame-Options SAMEORIGIN always;
+            add_header X-Content-Type-Options nosniff always;
+            add_header Referrer-Policy strict-origin-when-cross-origin always;
+        }
+    }

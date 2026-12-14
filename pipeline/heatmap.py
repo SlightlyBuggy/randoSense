@@ -9,6 +9,11 @@ median log RMS is moved to the reference speed with that exponent, and a segment
 median over its passes. Reads ``segment_passes.csv`` from each run directory and the segment
 geometry from ``network.sqlite``, and writes one self-contained HTML page. The page embeds ride
 locations, so keep it with the other generated output.
+
+With ``--public`` it writes the page meant for the public web instead: segments that touch any
+privacy area or zone (from a private file outside the repo) are left out before the page is built,
+and segments keep only their geometry, name, and normalized roughness; no timestamps, speeds,
+pass counts, activities, or impact markers.
 """
 
 from __future__ import annotations
@@ -62,6 +67,16 @@ CLASS_BREAKS_MG = (650, 750, 900, 1100, 1400)
 CLASS_COLORS = ("#1976d2", "#3b97f3", "#3fc35d", "#fac746", "#f27617", "#e02c2c")
 # Each direction is drawn this far to the right of the way, so both stay visible.
 DIRECTION_OFFSET_M = 4.0
+# The only segment fields a public page carries. A whitelist, so a field added to the private
+# map later is not published by accident.
+PUBLIC_SEGMENT_FIELDS = ("id", "name", "value_mg", "class", "line")
+# Privacy rules for --public, kept outside the repo (the repo is public):
+# {"areas": [{"south": .., "west": .., "north": .., "east": ..}],   lat/lon rectangles
+#  "zones": [{"lat": .., "lon": .., "radius_m": ..}]}                circles
+# A rectangle covering a whole neighbourhood hides more than a circle around a house, whose
+# centre the gaps would eventually give away.
+DEFAULT_PRIVACY_PATH = Path("~/.config/randosense/privacy.json")
+DEFAULT_PUBLIC_OUTPUT = Path("pipeline/output/public/index.html")
 
 
 @dataclass(frozen=True)
@@ -371,6 +386,137 @@ def class_labels() -> list[str]:
     return labels
 
 
+# --- privacy ----------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class PrivacyZone:
+    lat: float
+    lon: float
+    radius_m: float
+
+
+@dataclass(frozen=True)
+class PrivacyArea:
+    south: float
+    west: float
+    north: float
+    east: float
+
+
+@dataclass(frozen=True)
+class PrivacyRules:
+    areas: tuple[PrivacyArea, ...] = ()
+    zones: tuple[PrivacyZone, ...] = ()
+
+    def __bool__(self) -> bool:
+        return bool(self.areas or self.zones)
+
+
+def load_privacy_rules(path: Path) -> PrivacyRules:
+    """Read privacy areas and zones; refuse a missing, malformed, or empty file (a public map
+    must not be built without them)."""
+    try:
+        data = json.loads(path.expanduser().read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise ValueError(f"privacy file {path} not found; a public map needs privacy rules") from None
+    except json.JSONDecodeError as error:
+        raise ValueError(f"privacy file {path} is not valid JSON: {error.msg}") from None
+    if not isinstance(data, dict):
+        raise ValueError(f"privacy file {path} must be a JSON object")
+    areas = []
+    for i, area in enumerate(data.get("areas", [])):
+        try:
+            south, west = float(area["south"]), float(area["west"])
+            north, east = float(area["north"]), float(area["east"])
+        except (KeyError, TypeError, ValueError):
+            raise ValueError(f"privacy area {i} in {path} needs numeric south, west, north, east") from None
+        if not (-90 <= south < north <= 90 and -180 <= west < east <= 180):
+            raise ValueError(f"privacy area {i} in {path} is out of range or inverted")
+        areas.append(PrivacyArea(south, west, north, east))
+    zones = []
+    for i, zone in enumerate(data.get("zones", [])):
+        try:
+            lat, lon, radius = float(zone["lat"]), float(zone["lon"]), float(zone["radius_m"])
+        except (KeyError, TypeError, ValueError):
+            raise ValueError(f"privacy zone {i} in {path} needs numeric lat, lon, radius_m") from None
+        if not (-90 <= lat <= 90 and -180 <= lon <= 180 and radius > 0):
+            raise ValueError(f"privacy zone {i} in {path} is out of range")
+        zones.append(PrivacyZone(lat, lon, radius))
+    rules = PrivacyRules(tuple(areas), tuple(zones))
+    if not rules:
+        raise ValueError(f"privacy file {path} has no areas or zones; a public map needs one")
+    return rules
+
+
+def touches_area(area: PrivacyArea, line: Sequence[Sequence[float]]) -> bool:
+    """Whether a polyline has any point inside the rectangle (Liang-Barsky clipping per leg)."""
+    def inside(lat: float, lon: float) -> bool:
+        return area.south <= lat <= area.north and area.west <= lon <= area.east
+
+    if any(inside(lat, lon) for lat, lon in line):
+        return True
+    for (lat1, lon1), (lat2, lon2) in zip(line, line[1:]):
+        d_lon, d_lat = lon2 - lon1, lat2 - lat1
+        t0, t1 = 0.0, 1.0
+        for p, q in (
+            (-d_lon, lon1 - area.west),
+            (d_lon, area.east - lon1),
+            (-d_lat, lat1 - area.south),
+            (d_lat, area.north - lat1),
+        ):
+            if p == 0:
+                if q < 0:
+                    break
+            else:
+                t = q / p
+                if p < 0:
+                    t0 = max(t0, t)
+                else:
+                    t1 = min(t1, t)
+        else:
+            if t0 <= t1:
+                return True
+    return False
+
+
+def distance_to_polyline_m(zone: PrivacyZone, line: Sequence[Sequence[float]]) -> float:
+    """Shortest distance from the zone centre to a polyline, in a local flat projection."""
+    cos_lat = math.cos(math.radians(zone.lat))
+
+    def xy(lat: float, lon: float) -> tuple[float, float]:
+        return (
+            math.radians(lon - zone.lon) * cos_lat * EARTH_RADIUS_M,
+            math.radians(lat - zone.lat) * EARTH_RADIUS_M,
+        )
+
+    points = [xy(lat, lon) for lat, lon in line]
+    if len(points) == 1:
+        return math.hypot(*points[0])
+    best = math.inf
+    for (x1, y1), (x2, y2) in zip(points, points[1:]):
+        dx, dy = x2 - x1, y2 - y1
+        length_sq = dx * dx + dy * dy
+        t = 0.0 if length_sq == 0 else max(0.0, min(1.0, -(x1 * dx + y1 * dy) / length_sq))
+        best = min(best, math.hypot(x1 + t * dx, y1 + t * dy))
+    return best
+
+
+def is_private(rules: PrivacyRules, line: Sequence[Sequence[float]]) -> bool:
+    return any(touches_area(area, line) for area in rules.areas) or any(
+        distance_to_polyline_m(zone, line) <= zone.radius_m for zone in rules.zones
+    )
+
+
+def public_segments(segments: Sequence[dict[str, Any]], rules: PrivacyRules) -> list[dict[str, Any]]:
+    """Segments safe to publish: none touching a privacy area or zone, whitelisted fields only."""
+    return [
+        {key: segment[key] for key in PUBLIC_SEGMENT_FIELDS}
+        for segment in segments
+        if not is_private(rules, segment["line"])
+    ]
+
+
 # --- page -------------------------------------------------------------------------------------
 
 PAGE = """<!DOCTYPE html>
@@ -435,9 +581,9 @@ DATA.classes.forEach((c, i) => {
 
 const esc = s => String(s).replace(/[&<>"]/g, ch => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[ch]);
 const describe = s => `<b>${esc(s.name || "Unnamed way")}</b><br>`
-  + `<span class="num">${s.value_mg.toLocaleString()} mg</span> at ${DATA.reference}<br>`
-  + `<span class="muted">measured ${s.measured_mg.toLocaleString()} mg at ${s.speed_kmh} km/h · `
-  + `${s.passes} pass${s.passes === 1 ? "" : "es"}<br>${esc(s.id)} · ${s.first_pass.replace("T", " ").replace("Z", " UTC")}</span>`;
+  + `<span class="num">${s.value_mg.toLocaleString()} mg</span> at ${DATA.reference}`
+  + (DATA.public ? "" : `<br><span class="muted">measured ${s.measured_mg.toLocaleString()} mg at ${s.speed_kmh} km/h · `
+  + `${s.passes} pass${s.passes === 1 ? "" : "es"}<br>${esc(s.id)} · ${s.first_pass.replace("T", " ").replace("Z", " UTC")}</span>`);
 
 const layers = {};
 for (const s of DATA.segments) {
@@ -457,6 +603,7 @@ const impacts = L.layerGroup(DATA.impacts.map(i =>
       + (i.speed_kmh === null ? "" : ` · ${i.speed_kmh} km/h`) + `</span>`)
 )).addTo(map);
 document.getElementById("impact-count").textContent = DATA.impacts.length;
+if (DATA.public) document.getElementById("impact-toggle").remove();
 document.querySelector("#impact-toggle input").onchange = e =>
   e.target.checked ? impacts.addTo(map) : impacts.remove();
 
@@ -479,6 +626,7 @@ def render_page(
     activity_ids: Sequence[str],
     impacts: Sequence[dict[str, Any]] = (),
     band: str = DEFAULT_BAND,
+    public: bool = False,
 ) -> str:
     reference = f"{REFERENCE_SPEED_M_S * 3.6:.0f} km/h (15 mph)"
     if fit.method == "none":
@@ -499,15 +647,19 @@ def render_page(
                 " Temperature not corrected (needs passes from at least "
                 f"{MIN_TEMPERATURE_ACTIVITIES} rides spanning {MIN_TEMPERATURE_SPAN_C:.0f} °C)."
             )
-    summary = (
-        f"{len(segments)} segments from {len(activity_ids)} "
-        f"activit{'y' if len(activity_ids) == 1 else 'ies'}. {fit_text}"
-    )
+    if public:
+        summary = f"{len(segments)} segments. {fit_text}"
+    else:
+        summary = (
+            f"{len(segments)} segments from {len(activity_ids)} "
+            f"activit{'y' if len(activity_ids) == 1 else 'ies'}. {fit_text}"
+        )
     data = {
+        "public": public,
         "reference": reference,
         "classes": [{"color": c, "label": l} for c, l in zip(CLASS_COLORS, class_labels())],
         "segments": segments,
-        "impacts": list(impacts),
+        "impacts": [] if public else list(impacts),
     }
     payload = json.dumps(data, separators=(",", ":")).replace("</", "<\\/")
     return (
@@ -520,8 +672,16 @@ def render_page(
 
 
 def build_map(
-    network_path: Path, run_directories: Sequence[Path], output: Path, band: str = DEFAULT_BAND
+    network_path: Path,
+    run_directories: Sequence[Path],
+    output: Path,
+    band: str = DEFAULT_BAND,
+    privacy: PrivacyRules | None = None,
 ) -> dict[str, Any]:
+    """Write the map. With privacy rules it is the public page (see the module docstring)."""
+    public = privacy is not None
+    if public and not privacy:
+        raise ValueError("a public map needs at least one privacy area or zone")
     network = Network(network_path)
     try:
         version = network.version
@@ -532,13 +692,21 @@ def build_map(
     strokes = load_strokes(network_path, (p["stroke_id"] for p in passes))
     segments = build_segments(passes, fit, strokes)
     activity_ids = sorted({p["activity_id"] for p in passes})
-    impacts = load_impacts(run_directories)
+    all_segment_count = len(segments)
+    if public:
+        segments = public_segments(segments, privacy)
+        impacts: list[dict[str, Any]] = []
+    else:
+        impacts = load_impacts(run_directories)
     output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(render_page(segments, fit, activity_ids, impacts, band), encoding="utf-8")
+    page = render_page(segments, fit, activity_ids, impacts, band, public)
+    output.write_text(page, encoding="utf-8")
     return {
+        "public": public,
         "network_version": version,
         "pass_count": len(passes),
         "segment_count": len(segments),
+        "withheld_segment_count": all_segment_count - len(segments),
         "activity_ids": activity_ids,
         "speed_exponent": fit.exponent,
         "speed_fit": fit.method,
@@ -562,13 +730,28 @@ def main(argv: Iterable[str] | None = None) -> int:
         default=DEFAULT_BAND,
         help="vibration measure to map (default: total, both bands combined)",
     )
-    parser.add_argument("-o", "--output", type=Path, default=Path("pipeline/output/heatmap.html"))
+    parser.add_argument(
+        "--public",
+        action="store_true",
+        help=f"write the public page: private areas removed, private details stripped "
+        f"(default output {DEFAULT_PUBLIC_OUTPUT})",
+    )
+    parser.add_argument(
+        "--privacy",
+        type=Path,
+        default=Path(os.environ.get("RANDOSENSE_PRIVACY", DEFAULT_PRIVACY_PATH)),
+        help=f"privacy areas and zones for --public (default: $RANDOSENSE_PRIVACY or {DEFAULT_PRIVACY_PATH})",
+    )
+    parser.add_argument("-o", "--output", type=Path, default=None)
     args = parser.parse_args(argv)
     from pipeline.ingest import find_network
 
     try:
         network_path = args.network or find_network(Path("pipeline/output/network"))
-        summary = build_map(network_path, args.run_directories, args.output, args.band)
+        privacy = load_privacy_rules(args.privacy) if args.public else None
+        if args.output is None:
+            args.output = DEFAULT_PUBLIC_OUTPUT if args.public else Path("pipeline/output/heatmap.html")
+        summary = build_map(network_path, args.run_directories, args.output, args.band, privacy)
     except (OSError, ValueError, KeyError) as error:
         parser.error(str(error))
     coef = summary["temperature_coef"]
@@ -576,7 +759,12 @@ def main(argv: Iterable[str] | None = None) -> int:
     print(
         f"{args.output}: {summary['segment_count']} segments from {summary['pass_count']} passes, "
         f"speed exponent {summary['speed_exponent']:.2f} ({summary['speed_fit']}), "
-        f"temperature {temperature}, {summary['impact_count']} clipped impacts"
+        f"temperature {temperature}, "
+        + (
+            f"{summary['withheld_segment_count']} segments withheld for privacy (public page)"
+            if summary["public"]
+            else f"{summary['impact_count']} clipped impacts"
+        )
     )
     return 0
 

@@ -1,0 +1,6 @@
+apiVersion: v2
+name: randosense-map
+description: randoSense public roughness map at hunterandmarykate.org/randosense, pulled from Cloudflare R2
+type: application
+version: 0.1.3
+appVersion: "0.1.0"
