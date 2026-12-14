@@ -2,5 +2,5 @@ apiVersion: v2
 name: randosense-db
 description: randoSense Postgres (CloudNativePG + PostGIS) with backups to Cloudflare R2
 type: application
-version: 0.1.1
+version: 0.1.2
 appVersion: "17-3.5"

@@ -28,6 +28,8 @@ except ImportError:  # pragma: no cover - psycopg is in requirements.txt
     psycopg = None
 
 ADMIN_URL = os.environ.get("RANDOSENSE_TEST_DATABASE_URL")
+GARAGE_ROLE = "randosense_garage"
+GARAGE_PASSWORD = "garage-test"
 
 
 def ts(text: str) -> datetime:
@@ -44,11 +46,19 @@ class DatabaseTestCase(unittest.TestCase):
         self.db_name = f"rs_test_{uuid.uuid4().hex[:12]}"
         with psycopg.connect(ADMIN_URL, autocommit=True) as admin:
             admin.execute(f'CREATE DATABASE "{self.db_name}"')
+            # Roles are server-wide; in the cluster this one is a CNPG managed role.
+            if admin.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (GARAGE_ROLE,)).fetchone() is None:
+                admin.execute(f"CREATE ROLE {GARAGE_ROLE} LOGIN PASSWORD '{GARAGE_PASSWORD}'")
         params = conninfo_to_dict(ADMIN_URL)
         params["dbname"] = self.db_name
         self.url = make_conninfo(**params)
         self.conn = psycopg.connect(self.url, autocommit=True)
         self.applied = migrate(self.conn)
+
+    def garage_url(self) -> str:
+        params = conninfo_to_dict(self.url)
+        params.update(user=GARAGE_ROLE, password=GARAGE_PASSWORD)
+        return make_conninfo(**params)
 
     def tearDown(self) -> None:
         self.conn.close()
@@ -66,7 +76,7 @@ class MigrationTests(DatabaseTestCase):
     def test_applies_once_and_then_is_up_to_date(self) -> None:
         from pipeline.db.migrate import migrate
 
-        self.assertEqual(self.applied, ["0001_setup"])
+        self.assertEqual(self.applied, ["0001_setup", "0002_garage_role"])
         self.assertEqual(migrate(self.conn), [])
 
     def test_refuses_an_edited_migration(self) -> None:
@@ -230,3 +240,58 @@ class SetupFunctionTests(DatabaseTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class GarageRoleTests(DatabaseTestCase):
+    """The garage page's role reads setup and changes it only through the functions."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        build_dumont(self)
+        self.garage = psycopg.connect(self.garage_url(), autocommit=True)
+        self.addCleanup(self.garage.close)
+
+    def test_reads_tables_and_resolves_setup(self) -> None:
+        names = [r[0] for r in self.garage.execute("SELECT name FROM setup.bikes ORDER BY name")]
+        self.assertEqual(names, ["dumont", "q45"])
+        setup = self.garage.execute(
+            "SELECT setup.resolve_setup('dumont', %s)", (ts("2026-12-12T00:00:00"),)
+        ).fetchone()[0]
+        self.assertEqual(setup["sensors"][0]["mount_method"], "removable clamp")
+
+    def test_changes_through_functions(self) -> None:
+        self.garage.execute("SELECT setup.set_pressure('rear', 55, %s)", (ts("2026-12-13T00:00:00"),))
+        self.garage.execute("SELECT setup.remove_sensor('xiao-1', %s)", (ts("2026-12-13T00:00:00"),))
+        self.assertEqual(
+            self.one("SELECT pressure_psi FROM setup.tire_pressure WHERE valid_to IS NULL AND tire_id = "
+                     "(SELECT id FROM setup.tires WHERE name = 'rear')"),
+            55,
+        )
+        self.assertIsNone(self.one("SELECT setup.sensor_bike_at('xiao-1', %s)", ts("2026-12-14T00:00:00")))
+
+    def test_function_errors_still_reach_the_caller(self) -> None:
+        with self.assertRaises(errors.NoDataFound):
+            self.garage.execute("SELECT setup.set_pressure('no such tire', 55)")
+
+    def test_cannot_write_tables_directly(self) -> None:
+        for statement in (
+            "INSERT INTO setup.bikes (name) VALUES ('stolen')",
+            "UPDATE setup.tire_pressure SET pressure_psi = 10",
+            "DELETE FROM setup.sensor_install",
+        ):
+            with self.subTest(statement=statement), self.assertRaises(errors.InsufficientPrivilege):
+                self.garage.execute(statement)
+
+    def test_cannot_call_the_helpers(self) -> None:
+        # _end_at builds SQL from its arguments; running it as the owner would be an injection.
+        with self.assertRaises(errors.InsufficientPrivilege):
+            self.garage.execute(
+                "SELECT setup._end_at('bikes', 'true; DROP TABLE setup.bikes; --', now(), 1)"
+            )
+        with self.assertRaises(errors.InsufficientPrivilege):
+            self.garage.execute("SELECT setup._id('bikes', 'dumont')")
+
+    def test_cannot_create_objects_in_setup(self) -> None:
+        with self.assertRaises(errors.InsufficientPrivilege):
+            self.garage.execute("CREATE TABLE setup.mine (x int)")
+

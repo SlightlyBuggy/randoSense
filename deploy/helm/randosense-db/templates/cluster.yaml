@@ -21,6 +21,21 @@ spec:
       postInitApplicationSQL:
         - CREATE EXTENSION IF NOT EXISTS postgis
         - CREATE EXTENSION IF NOT EXISTS btree_gist
+  # Roles other than the app owner (which runs migrations). Each reads its password from a
+  # basic-auth Secret created out of band; migrations grant it what it may do.
+  {{- with .Values.roles }}
+  managed:
+    roles:
+      {{- range . }}
+      - name: {{ .name }}
+        ensure: present
+        login: true
+        inherit: false
+        connectionLimit: {{ .connectionLimit | default 10 }}
+        passwordSecret:
+          name: {{ .secretName }}
+      {{- end }}
+  {{- end }}
   backup:
     retentionPolicy: {{ $b.retentionPolicy | quote }}
     barmanObjectStore:

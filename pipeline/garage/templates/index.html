@@ -1,0 +1,148 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>randoSense garage</title>
+<style>
+  :root { color-scheme: light dark; --fg: #1d1d1f; --bg: #f5f5f7; --card: #fff; --muted: #6e6e73;
+          --line: #d2d2d7; --accent: #0a66c2; --ok: #1e7b34; --err: #b3261e; }
+  @media (prefers-color-scheme: dark) {
+    :root { --fg: #f5f5f7; --bg: #111; --card: #1c1c1e; --muted: #a1a1a6; --line: #3a3a3c;
+            --accent: #4ea1ff; --ok: #5ccf74; --err: #ff6b60; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 16px/1.4 system-ui, -apple-system, sans-serif; color: var(--fg); background: var(--bg); }
+  main { max-width: 34rem; margin: 0 auto; padding: 1rem; }
+  header { display: flex; justify-content: space-between; align-items: baseline; }
+  h1 { font-size: 1.3rem; margin: 0 0 .75rem; }
+  h2 { font-size: 1.15rem; margin: 0 0 .5rem; }
+  h3 { font-size: .95rem; margin: 1rem 0 .4rem; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+  section { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 1rem; margin-bottom: 1rem; }
+  .muted, small { color: var(--muted); }
+  .banner { padding: .6rem .8rem; border-radius: 8px; margin-bottom: 1rem; font-weight: 600; }
+  .ok { background: color-mix(in srgb, var(--ok) 15%, transparent); color: var(--ok); }
+  .err { background: color-mix(in srgb, var(--err) 15%, transparent); color: var(--err); }
+  .row { display: flex; gap: .5rem; align-items: center; padding: .35rem 0; border-top: 1px solid var(--line); }
+  .row:first-of-type { border-top: 0; }
+  .row > .grow { flex: 1; min-width: 0; }
+  input, select, button { font: inherit; padding: .55rem .6rem; border-radius: 8px; border: 1px solid var(--line);
+                          background: var(--bg); color: var(--fg); }
+  input[type=number] { width: 5.5rem; text-align: right; }
+  select, input[type=text] { width: 100%; }
+  button { background: var(--accent); color: #fff; border: 0; font-weight: 600; cursor: pointer; }
+  button.quiet { background: transparent; color: var(--accent); border: 1px solid var(--line); }
+  .actions { display: flex; gap: .5rem; margin-top: .6rem; }
+  .actions > * { flex: 1; }
+  label.field { display: block; margin: .4rem 0; }
+  label.field > span { display: block; font-size: .85rem; color: var(--muted); }
+  details { margin-top: .75rem; }
+  summary { cursor: pointer; color: var(--accent); }
+  ul.recent { list-style: none; padding: 0; margin: 0; }
+  ul.recent li { padding: .25rem 0; border-top: 1px solid var(--line); }
+  ul.recent li:first-child { border-top: 0; }
+</style>
+</head>
+<body>
+<main>
+  <header><h1>Garage</h1><small>{{ user }}</small></header>
+  {% if done %}<div class="banner ok">{{ done }}</div>{% endif %}
+  {% if error %}<div class="banner err">{{ error }}</div>{% endif %}
+
+  {% for bike in bikes %}
+  <section>
+    <h2>{{ bike.bike }}</h2>
+
+    {% set tired = bike.wheels | selectattr("tire") | list %}
+    {% if tired %}
+    <form method="post" action="{{ base }}/pressure">
+      <input type="hidden" name="bike" value="{{ bike.bike }}">
+      {% for wheel in tired %}
+      <div class="row">
+        <div class="grow">
+          <strong>{{ wheel.position | label }}</strong> · {{ wheel.tire.name }}<br>
+          <small>{% if pressure_checked.get(wheel.tire.name) %}checked {{ pressure_checked[wheel.tire.name] | local }}{% else %}no pressure recorded{% endif %}</small>
+        </div>
+        <input type="number" name="psi:{{ wheel.tire.name }}" value="{{ wheel.tire.pressure_psi if wheel.tire.pressure_psi is not none else '' }}"
+               inputmode="decimal" step="0.5" min="5" max="150" required aria-label="{{ wheel.tire.name }} psi"> psi
+      </div>
+      {% endfor %}
+      <div class="actions"><button type="submit">Record pressures</button></div>
+      <small>Unchanged values still record a check at this moment.</small>
+    </form>
+    {% else %}
+    <p class="muted">No tires mounted.</p>
+    {% endif %}
+
+    <h3>Sensors</h3>
+    {% for sensor in bike.sensors %}
+    <form method="post" action="{{ base }}/sensor/remove" class="row">
+      <input type="hidden" name="sensor" value="{{ sensor.sensor }}">
+      <div class="grow">
+        <strong>{{ sensor.sensor }}</strong><br>
+        <small>{{ [sensor.mount_location, sensor.mount_method] | select | join(", ") }}{% if sensor.axle_offset_mm is not none %}, {{ sensor.axle_offset_mm }} mm from axle{% endif %}{% if sensor.firmware %} · firmware {{ sensor.firmware }}{% endif %}</small>
+      </div>
+      <button type="submit" class="quiet">Remove</button>
+    </form>
+    {% else %}
+    <p class="muted">No sensor installed: rides are held off the map.</p>
+    {% endfor %}
+
+    <details>
+      <summary>Wheels and tires</summary>
+      {% for wheel in bike.wheels %}
+      <div class="row"><div class="grow"><strong>{{ wheel.position | label }}</strong> · {{ wheel.wheel }}<br>
+        <small>{{ wheel.tire.name if wheel.tire else "no tire" }}{% if wheel.tire and wheel.tire.model %} ({{ wheel.tire.model }}{% if wheel.tire.nominal_width_mm %} {{ wheel.tire.nominal_width_mm }} mm{% endif %}, {{ wheel.tire.casing }}){% endif %}</small></div></div>
+      {% endfor %}
+      {% if spare_tires and bike.wheels %}
+      <form method="post" action="{{ base }}/tire">
+        <label class="field"><span>Mount tire</span><select name="tire">{% for t in spare_tires %}<option>{{ t }}</option>{% endfor %}</select></label>
+        <label class="field"><span>on wheel</span><select name="wheel">{% for w in bike.wheels %}<option>{{ w.wheel }}</option>{% endfor %}</select></label>
+        <div class="actions"><button type="submit">Mount tire</button></div>
+      </form>
+      {% endif %}
+      {% if spare_wheels %}
+      <form method="post" action="{{ base }}/wheel">
+        <input type="hidden" name="bike" value="{{ bike.bike }}">
+        <label class="field"><span>Put wheel</span><select name="wheel">{% for w in spare_wheels %}<option>{{ w }}</option>{% endfor %}</select></label>
+        <label class="field"><span>at</span><select name="position">{% for p in positions %}<option value="{{ p }}">{{ p | label }}</option>{% endfor %}</select></label>
+        <div class="actions"><button type="submit">Mount wheel</button></div>
+      </form>
+      {% endif %}
+    </details>
+  </section>
+  {% else %}
+  <section><p class="muted">No bikes yet: add one with <code>python -m pipeline.setup add bike</code>.</p></section>
+  {% endfor %}
+
+  {% if idle_sensors %}
+  <section>
+    <h2>Sensors not installed</h2>
+    {% for s in idle_sensors %}
+    <form method="post" action="{{ base }}/sensor/install">
+      <input type="hidden" name="sensor" value="{{ s.name }}">
+      <h3>{{ s.name }}</h3>
+      <label class="field"><span>Bike</span><select name="bike">{% for bike in bikes %}<option{% if bike.bike == s.last_bike %} selected{% endif %}>{{ bike.bike }}</option>{% endfor %}</select></label>
+      <label class="field"><span>Mount location</span><input type="text" name="mount_location" value="{{ s.mount_location or '' }}" required></label>
+      <label class="field"><span>Mount method</span><input type="text" name="mount_method" value="{{ s.mount_method or '' }}" required></label>
+      <label class="field"><span>Distance from axle (mm)</span><input type="number" name="axle_offset_mm" value="{{ s.axle_offset_mm if s.axle_offset_mm is not none else '' }}" inputmode="decimal" step="any"></label>
+      <label class="field"><span>Orientation</span><input type="text" name="orientation" value="{{ s.orientation or '' }}"></label>
+      <label class="field"><span>Notes</span><input type="text" name="notes" value="{{ s.notes or '' }}"></label>
+      <div class="actions"><button type="submit">Install</button></div>
+    </form>
+    {% endfor %}
+  </section>
+  {% endif %}
+
+  {% if recent %}
+  <section>
+    <h2>Recent changes</h2>
+    <ul class="recent">
+      {% for at, what in recent %}<li><small>{{ at | local }}</small> · {{ what }}</li>{% endfor %}
+    </ul>
+  </section>
+  {% endif %}
+</main>
+</body>
+</html>

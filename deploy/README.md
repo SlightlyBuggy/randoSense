@@ -55,6 +55,7 @@ Postgres 17 with PostGIS for setup tracking (and later the heat map and gold mod
   - `barman/`: continuous WAL archiving plus a daily base backup at 03:00, kept 30 days (point-in-time restore).
   - `pg_dump/`: a nightly `pg_dump --format=custom` at 03:30, kept 60 days.
 - A backup counts only after a test restore has worked (see below).
+- Login roles besides the app owner are CNPG managed roles (`roles` in the values), each with a basic-auth Secret created out of band. Migrations grant them what they may do; create the role before running the migration that mentions it.
 
 ### One-time setup
 
@@ -82,4 +83,34 @@ Both backup paths were restored successfully on 2026-12-14. Repeat after any cha
 - **Barman (point in time):** write a marker row, run `SELECT pg_switch_wal()`, then apply a one-instance `Cluster` named `randosense-db-restore-test` with `bootstrap.recovery.source` pointing at an `externalClusters` entry: the same `barmanObjectStore` settings as the real cluster, with `serverName: randosense-db`. Give the test cluster **no `backup` section**, so it never writes into the real backup path. Check that the marker row is there, then delete the test cluster. A marker written after the last base backup proves WAL replay works.
 - **pg_dump:** `kubectl create job randosense-db-dump-test --from=cronjob/randosense-db-dump`, download the newest file from `pg_dump/`, and `pg_restore --no-owner` it into a scratch `ghcr.io/cloudnative-pg/postgis:17-3.5` container (`--platform linux/amd64` on Apple silicon).
 - `pg_dump` runs as the app user, so every object must be owned by `randosense`. Migrations run as that user; anything created by hand as `postgres` makes the dump fail.
-- Docker Desktop on the Mac cannot reach LAN addresses such as `192.168.0.132`; connect from the Mac itself.
+- Docker Desktop on the Mac needs its "allow LAN access" permission to reach `192.168.0.132`.
+
+## Garage page (`helm/randosense-garage`)
+
+The phone page for setup changes (`pipeline/README.md`, "Garage page"), at `hunterandmarykate.org/randosense/garage/`. One pod; the longer Ingress path wins over the map's `/randosense`.
+
+It edits data, so it must only ever be reached through Cloudflare Access. The router forwards 80/443 straight to Traefik, which skips Cloudflare; the app therefore checks the Access token on every request and answers 403 without a valid one for an allowed email. Never deploy it without the Access Secret below: it refuses to start without one.
+
+### One-time setup
+
+1. Database role. Create its Secret (the password is generated and never shown), then deploy the database chart, which creates `randosense_garage`, and run the migrations (`pipeline/README.md`):
+
+   ```sh
+   kubectl create secret generic randosense-garage-db -n default --type=kubernetes.io/basic-auth \
+     --from-literal=username=randosense_garage \
+     --from-literal=password="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+   kubectl label secret randosense-garage-db -n default cnpg.io/reload=true
+   ```
+
+2. Cloudflare Access (Zero Trust dashboard): Access → Applications → Add → Self-hosted. Domain `hunterandmarykate.org`, path `randosense/garage`. Policy: Allow, include the rider's email (one-time PIN login is enough). Note the team domain (`<team>.cloudflareaccess.com`) and the application's Audience (AUD) tag.
+3. Create the Access Secret (the email stays out of every repo):
+
+   ```sh
+   kubectl create secret generic randosense-garage-access -n default \
+     --from-literal=team_domain=<team>.cloudflareaccess.com \
+     --from-literal=aud=<AUD tag> \
+     --from-literal=allowed_emails=<email>
+   ```
+
+4. Image and deploy: `make -C pipeline/garage release TAG=x.y.z`; in `../homelab/helmfile.yaml` change the release to `installed: true`, then `make sync-randosense-garage` there.
+5. Check: `https://hunterandmarykate.org/randosense/garage/` asks for an Access login, then shows the page; the same path requested straight from the home IP with the site's Host header answers 403.

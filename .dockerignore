@@ -1,0 +1,7 @@
+# The only image built from this repo is the garage page. Send nothing else to the build:
+# ride data and credentials must never end up in an image.
+*
+!pipeline/__init__.py
+!pipeline/db/__init__.py
+!pipeline/garage/
+**/__pycache__

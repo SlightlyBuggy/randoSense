@@ -1,0 +1,10 @@
+# The garage page (python -m pipeline.garage); the pipeline itself does not need these.
+fastapi>=0.115
+uvicorn>=0.30
+jinja2>=3.1
+python-multipart>=0.0.9
+pyjwt[crypto]>=2.8
+psycopg[binary]>=3.2
+tzdata
+# Tests only
+httpx>=0.27

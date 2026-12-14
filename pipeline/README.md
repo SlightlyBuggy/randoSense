@@ -118,18 +118,37 @@ python -m pipeline.ride_setup pipeline/output/<activity-id>-<hash> ...
 
 `python -m pipeline.setup --help` lists every command (`add`, `mount-tire`, `remove-sensor`, `firmware`, `suspension`, `load`, ...).
 
+### Garage page
+
+`pipeline/garage/` is a phone-sized page at `hunterandmarykate.org/randosense/garage/` for the changes made at the bike: record tire pressures (the form is filled with the current values, so a pressure check before a ride is one tap), remove the sensor and reinstall it with the same mount, mount a spare tire or wheel. It shows each bike's current setup and the latest changes. Changes are recorded at the moment they are sent; backdate with the command line.
+
+- Plain HTML forms, no JavaScript. FastAPI, with its own `pipeline/garage/requirements.txt`.
+- Behind Cloudflare Access, and the app checks the Access token itself (signature, audience, issuer, expiry, allowed email): requests that reach the cluster without going through Access get 403. Form posts must come from the same origin.
+- It connects as `randosense_garage`, which can read the setup tables and call the change functions, nothing else (migration `0002_garage_role`).
+
+Run it locally against a test database, without the Access check (it then listens on 127.0.0.1 only):
+
+```sh
+pip install -r pipeline/garage/requirements.txt
+RANDOSENSE_DATABASE_URL=... python -m pipeline.garage --dev-no-auth   # http://127.0.0.1:8080/randosense/garage/
+```
+
+Image and deployment: `make -C pipeline/garage release TAG=x.y.z`, then `deploy/README.md`.
+
 ## Tests
 
 ```sh
 python -m unittest discover -s pipeline/tests -v
 ```
 
-The database tests run only when `RANDOSENSE_TEST_DATABASE_URL` points at a throwaway server where they may create and drop databases:
+The garage tests need `pipeline/garage/requirements.txt`. The database tests run only when `RANDOSENSE_TEST_DATABASE_URL` points at a throwaway server where they may create and drop databases:
 
 ```sh
 docker run -d --name rs-testdb -p 55432:5432 -e POSTGRES_PASSWORD=test postgres:17-alpine
 RANDOSENSE_TEST_DATABASE_URL=postgresql://postgres:test@localhost:55432/postgres \
   python -m unittest discover -s pipeline/tests -v
 ```
+
+They create the `randosense_garage` role on that server if it is missing (in the cluster it is a managed role).
 
 The shared machine-readable Packet v1 vectors are in `test-vectors/packet-v1.csv`.
