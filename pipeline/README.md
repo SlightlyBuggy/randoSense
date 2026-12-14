@@ -50,7 +50,7 @@ Set `VALHALLA_URL` or pass `--valhalla-url` to use another Valhalla instance. Se
 
 ## Ingest (all steps)
 
-`pipeline/ingest.py` runs silver → map matching → segment passes for one or more FIT files, skipping steps whose recorded inputs still match (content hash, Valhalla tileset, network version, matched-records hash). With Valhalla running and one network built:
+`pipeline/ingest.py` runs silver → map matching → segment passes → ride setup for one or more FIT files, skipping steps whose recorded inputs still match (content hash, Valhalla tileset, network version, matched-records hash). The ride-setup step runs when a database is configured (`$RANDOSENSE_DATABASE_URL`, see Database) and is skipped otherwise. With Valhalla running and one network built:
 
 ```sh
 python -m pipeline.ingest ciq/BikeSensor/fit/*.fit
@@ -108,6 +108,12 @@ python -m pipeline.setup pressure dumont 60                  # every tire on the
 python -m pipeline.setup pressure dumont front=55 rear=60    # front covers both trike fronts
 python -m pipeline.setup mount-wheel "aeolus rear" dumont rear --at 2026-12-20T08:00
 python -m pipeline.setup install-sensor xiao-1 dumont --location "rear swing arm" --method "removable clamp" --axle-mm 95
+```
+
+`pipeline/ride_setup.py` (also run by `ingest`) ties each ride to its setup and writes `ride_setup.json` into the run directory: the sensor (the only one in the database, or `--sensor`), the bike (where that sensor was installed at the ride's start, or `--bike`; later the Garmin gear), the resolved setup, and its SHA-256 fingerprint. Rides on identical setups share a fingerprint; correcting setup history changes the fingerprint of exactly the rides it affects. A ride is **held** when the sensor was not installed at its start (bench and hand-carried tests) or the bike disagrees with the installation; the map leaves held rides out.
+
+```sh
+python -m pipeline.ride_setup pipeline/output/<activity-id>-<hash> ...
 ```
 
 `python -m pipeline.setup --help` lists every command (`add`, `mount-tire`, `remove-sensor`, `firmware`, `suspension`, `load`, ...).

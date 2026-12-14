@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Process FIT activities end to end: silver records, map matching, and segment passes.
+"""Process FIT activities end to end: silver records, map matching, segment passes, and setup.
 
-For each FIT file, runs ``process_activity`` → ``map_match`` → ``segments`` and skips any step
-whose recorded inputs still match:
+For each FIT file, runs ``process_activity`` → ``map_match`` → ``segments`` → ``ride_setup`` and
+skips any step whose recorded inputs still match:
 
 - silver records: a run directory for the same activity ID and content hash already exists, with
   the current manifest schema
@@ -10,6 +10,10 @@ whose recorded inputs still match:
   running Valhalla's tileset
 - segment passes: ``segment_passes.json`` has the current schema, the network version, and the
   hash of the current ``matched_records.csv``
+- setup: always resolved again when a database is configured (one query); ``ride_setup.json`` is
+  rewritten only if the result changed, so edits to setup history reach the rides they affect.
+  Without a database (no ``--database-url``, ``$RANDOSENSE_DATABASE_URL``, or ``PGHOST``) the
+  step is skipped.
 
 Code changes are not detected; pass ``--force`` to rerun every step. Each activity is processed
 independently: a failure is reported and the remaining files are still processed.
@@ -25,7 +29,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from pipeline import map_match, segments
+import psycopg
+
+from pipeline import map_match, ride_setup, segments
+from pipeline.db import DATABASE_URL_ENV, connect
 from pipeline.network import Network, sha256_file
 from pipeline.process_activity import (
     MANIFEST_SCHEMA_VERSION,
@@ -96,6 +103,7 @@ def ingest_activity(
     packet_csv: Path | None = None,
     force: bool = False,
     post_json: Callable[[str, dict[str, Any]], dict[str, Any]] = map_match.http_post_json,
+    db: Any = None,
 ) -> IngestResult:
     result = IngestResult(fit_path, activity_id or default_activity_id(fit_path))
     try:
@@ -121,6 +129,16 @@ def ingest_activity(
         else:
             segments.segment_run(run_directory, network)
             result.steps["segments"] = "ran"
+
+        if db is None:
+            result.steps["setup"] = "skipped (no database)"
+        else:
+            resolved = ride_setup.resolve_ride(db, run_directory)
+            changed = ride_setup.write_ride_setup(run_directory, resolved)
+            if resolved["status"] == "held":
+                result.steps["setup"] = f"HELD: {resolved['reason']}"
+            else:
+                result.steps["setup"] = "updated" if changed else "current"
     except Exception as error:  # noqa: BLE001 - report per activity and keep going
         result.error = f"{type(error).__name__}: {error}"
     return result
@@ -148,6 +166,7 @@ def ingest(
     force: bool = False,
     post_json: Callable[[str, dict[str, Any]], dict[str, Any]] = map_match.http_post_json,
     valhalla_status: dict[str, Any] | None = None,
+    db: Any = None,
 ) -> list[IngestResult]:
     if (activity_id is not None or packet_csv is not None) and len(fit_paths) != 1:
         raise ValueError("--activity-id and --packets-csv apply to a single FIT file")
@@ -166,6 +185,7 @@ def ingest(
                 packet_csv=packet_csv,
                 force=force,
                 post_json=post_json,
+                db=db,
             )
             for fit_path in fit_paths
         ]
@@ -192,9 +212,18 @@ def main(argv: Iterable[str] | None = None) -> int:
     parser.add_argument("--activity-id", help="activity ID for a single FIT file")
     parser.add_argument("--packets-csv", type=Path, help="Packet v1 sidecar for a single FIT file")
     parser.add_argument("--force", action="store_true", help="rerun every step")
+    parser.add_argument(
+        "--database-url",
+        default=os.environ.get(DATABASE_URL_ENV),
+        help=f"setup database (default: ${DATABASE_URL_ENV}, or PGHOST and friends if set)",
+    )
     args = parser.parse_args(argv)
 
+    db = None
     try:
+        if args.database_url or os.environ.get("PGHOST"):
+            db = connect(args.database_url)
+            db.autocommit = True
         network_path = args.network or find_network(args.output_dir / "network")
         results = ingest(
             args.fit_files,
@@ -204,9 +233,13 @@ def main(argv: Iterable[str] | None = None) -> int:
             activity_id=args.activity_id,
             packet_csv=args.packets_csv,
             force=args.force,
+            db=db,
         )
-    except (OSError, ValueError, map_match.ValhallaError) as error:
-        parser.error(str(error))
+    except (OSError, ValueError, map_match.ValhallaError, psycopg.Error) as error:
+        parser.error(str(error).strip())
+    finally:
+        if db is not None:
+            db.close()
 
     for result in results:
         if result.error:

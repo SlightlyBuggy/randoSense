@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Any
 
 from pipeline.network import EARTH_RADIUS_M, Network, polyline_lengths, step_m
+from pipeline.ride_setup import read_ride_setup
 
 # DESIGN.md's reference conditions for normalized roughness: 15 mph and 20 °C.
 REFERENCE_SPEED_M_S = 6.7056
@@ -127,6 +128,13 @@ def load_passes(
                     }
                 )
     return passes
+
+
+def run_activity_id(run_directory: Path) -> str | None:
+    try:
+        return json.loads((run_directory / "manifest.json").read_text(encoding="utf-8"))["activity_id"]
+    except (OSError, ValueError, KeyError):
+        return None
 
 
 def load_impacts(run_directories: Sequence[Path]) -> list[dict[str, Any]]:
@@ -687,7 +695,23 @@ def build_map(
         version = network.version
     finally:
         network.close()
+    # Rides held by pipeline.ride_setup (no sensor installed, or the bike disagrees with the
+    # installation) stay off the map until the setup history is fixed. Rides with no
+    # ride_setup.json (no database configured) are used, with their setup unknown.
+    setups = {run: read_ride_setup(run) for run in run_directories}
+    held = sorted(s["activity_id"] for s in setups.values() if s and s["status"] == "held")
+    run_directories = [run for run, s in setups.items() if not (s and s["status"] == "held")]
     passes = load_passes(run_directories, version, band)
+    # Setups of the rides that actually put passes on the map.
+    contributing = {p["activity_id"] for p in passes}
+    fingerprints = {
+        s["setup_fingerprint"]
+        for s in setups.values()
+        if s and s["status"] == "resolved" and s["activity_id"] in contributing
+    }
+    unknown_setup = sum(
+        1 for run in run_directories if setups[run] is None and run_activity_id(run) in contributing
+    )
     fit = fit_speed_exponent(passes)
     strokes = load_strokes(network_path, (p["stroke_id"] for p in passes))
     segments = build_segments(passes, fit, strokes)
@@ -707,6 +731,9 @@ def build_map(
         "pass_count": len(passes),
         "segment_count": len(segments),
         "withheld_segment_count": all_segment_count - len(segments),
+        "held_activity_ids": held,
+        "setup_count": len(fingerprints),
+        "unknown_setup_count": unknown_setup,
         "activity_ids": activity_ids,
         "speed_exponent": fit.exponent,
         "speed_fit": fit.method,
@@ -754,6 +781,15 @@ def main(argv: Iterable[str] | None = None) -> int:
         summary = build_map(network_path, args.run_directories, args.output, args.band, privacy)
     except (OSError, ValueError, KeyError) as error:
         parser.error(str(error))
+    if summary["held_activity_ids"]:
+        print(f"left out, held by ride_setup: {', '.join(summary['held_activity_ids'])}")
+    if summary["unknown_setup_count"]:
+        print(f"{summary['unknown_setup_count']} run(s) have no ride_setup.json; their setup is unknown")
+    if summary["setup_count"] > 1:
+        print(
+            f"note: {summary['setup_count']} different setups are mixed; "
+            "the per-setup factor is not fitted yet, so their values are not comparable"
+        )
     coef = summary["temperature_coef"]
     temperature = "not fitted" if coef is None else f"{(math.exp(coef) - 1) * 100:+.1f}% per °C"
     print(

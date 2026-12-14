@@ -217,6 +217,40 @@ class BuildMapTests(unittest.TestCase):
             self.assertNotIn("2026-12-10", page)
             self.assertNotIn("activit", page.split("const DATA")[0].split("<aside>")[1])
 
+    def test_held_rides_are_left_out(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            osm_path = root / "test.osm"
+            osm_path.write_text(osm_xml(), encoding="utf-8")
+            network_path = build_network(osm_path, root / "network")
+            network = Network(network_path)
+            version = network.version
+            network.close()
+            runs = []
+            for activity, status in (("kept", "resolved"), ("held", "held")):
+                run = root / activity
+                run.mkdir()
+                row = dict.fromkeys(PASS_COLUMNS, "")
+                row.update(
+                    network_version=version, activity_id=activity, segment_id="10:0:f", stroke_id=10,
+                    segment_index=0, direction="f", start_timestamp="2026-12-10T20:00:00Z",
+                    moving_point_count=8, segment_coverage=0.9,
+                    mean_log_speed=math.log(REFERENCE_SPEED_M_S), median_log_vib_rms_g=math.log(0.5),
+                )
+                with (run / "segment_passes.csv").open("w", newline="", encoding="utf-8") as out:
+                    writer = csv.DictWriter(out, fieldnames=PASS_COLUMNS)
+                    writer.writeheader()
+                    writer.writerow(row)
+                (run / "ride_setup.json").write_text(json.dumps({
+                    "activity_id": activity, "status": status,
+                    "setup_fingerprint": "f1" if status == "resolved" else None,
+                }), encoding="utf-8")
+                runs.append(run)
+            summary = build_map(network_path, runs, root / "map.html")
+            self.assertEqual(summary["pass_count"], 1)
+            self.assertEqual(summary["held_activity_ids"], ["held"])
+            self.assertEqual((summary["setup_count"], summary["unknown_setup_count"]), (1, 0))
+
     def test_public_map_refuses_empty_privacy_zones(self) -> None:
         with self.assertRaises(ValueError):
             build_map(Path("unused.sqlite"), [], Path("unused.html"), privacy=PrivacyRules())

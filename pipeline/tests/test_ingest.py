@@ -92,13 +92,13 @@ class IngestTests(unittest.TestCase):
         [first] = self.run_ingest([self.fit])
         self.assertIsNone(first.error)
         self.assertEqual(first.activity_id, "123")
-        self.assertEqual(first.steps, {"silver": "ran", "map_match": "ran", "segments": "ran"})
+        self.assertEqual(first.steps, {"silver": "ran", "map_match": "ran", "segments": "ran", "setup": "skipped (no database)"})
         with (first.run_directory / "segment_passes.csv").open(newline="", encoding="utf-8") as f:
             self.assertEqual([r["segment_id"] for r in csv.DictReader(f)], ["10:0:f"])
 
         [second] = self.run_ingest([self.fit])
         self.assertEqual(
-            second.steps, {"silver": "current", "map_match": "current", "segments": "current"}
+            second.steps, {"silver": "current", "map_match": "current", "segments": "current", "setup": "skipped (no database)"}
         )
         self.assertEqual(self.process_activity.call_count, 1)
 
@@ -106,7 +106,7 @@ class IngestTests(unittest.TestCase):
         self.run_ingest([self.fit], tileset=1)
         [result] = self.run_ingest([self.fit], tileset=2)
         self.assertEqual(
-            result.steps, {"silver": "current", "map_match": "ran", "segments": "current"}
+            result.steps, {"silver": "current", "map_match": "ran", "segments": "current", "setup": "skipped (no database)"}
         )
 
     def test_changed_fit_gets_new_run_directory(self) -> None:
@@ -119,7 +119,7 @@ class IngestTests(unittest.TestCase):
     def test_force_reruns_everything(self) -> None:
         self.run_ingest([self.fit])
         [result] = self.run_ingest([self.fit], force=True)
-        self.assertEqual(result.steps, {"silver": "ran", "map_match": "ran", "segments": "ran"})
+        self.assertEqual(result.steps, {"silver": "ran", "map_match": "ran", "segments": "ran", "setup": "skipped (no database)"})
 
     def test_failure_is_reported_and_other_activities_continue(self) -> None:
         corrupt = self.root / "999_ACTIVITY.fit"
