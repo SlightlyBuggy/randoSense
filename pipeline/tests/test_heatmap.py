@@ -279,7 +279,7 @@ class BuildMapTests(unittest.TestCase):
             for segment in data["segments"]:
                 self.assertEqual(set(segment), set(PUBLIC_SEGMENT_FIELDS))
             self.assertNotIn("2026-12-10", page)
-            self.assertNotIn("activit", page.split("const DATA")[0].split("<aside>")[1])
+            self.assertNotIn("activit", page.split("const DATA")[0].split("<aside")[1])
 
     def test_held_rides_are_left_out(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

@@ -496,7 +496,7 @@ PAGE = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>__TITLE__</title>
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
   integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="">
@@ -504,16 +504,31 @@ PAGE = """<!DOCTYPE html>
   integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
 <style>
   html, body { margin: 0; height: 100%; font: 14px/1.4 system-ui, sans-serif; color: #1f1f1f; }
-  body { display: flex; }
-  #map { flex: 1; }
-  aside { width: 300px; overflow-y: auto; padding: 16px; box-sizing: border-box;
-          border-right: 1px solid #e3e3e3; background: #fff; }
-  h1 { font-size: 16px; margin: 0 0 4px; }
-  .sub { color: #5c5c5c; font-size: 12px; margin: 0 0 12px; }
-  .legend { margin: 12px 0 16px; }
-  .legend div { display: flex; align-items: center; gap: 8px; margin: 3px 0; }
-  .swatch { width: 28px; height: 6px; border-radius: 3px; }
-  h2 { font-size: 13px; margin: 16px 0 6px; }
+  #map { position: absolute; inset: 0; }
+  /* The panel floats over the map: a card at the top left on wide screens, a sheet along the
+     bottom on phones. Folded, it keeps only its title and the colour scale. */
+  #panel { position: absolute; z-index: 1000; top: 10px; left: 10px; width: 290px;
+           max-height: calc(100% - 50px); display: flex; flex-direction: column;
+           background: rgba(255, 255, 255, 0.96); border-radius: 8px;
+           box-shadow: 0 1px 6px rgba(0, 0, 0, 0.25); }
+  #panel-head { padding: 8px 12px 6px; }
+  h1 { font-size: 15px; margin: 0; }
+  #panel-toggle { display: flex; width: 100%; align-items: center; justify-content: space-between;
+                  gap: 8px; padding: 4px 0; border: 0; background: none; font: inherit;
+                  color: inherit; cursor: pointer; text-align: left; }
+  .chevron { width: 18px; height: 18px; flex: none; transition: transform 0.15s; }
+  #panel.folded .chevron { transform: rotate(180deg); }
+  .scale { margin: 6px 0 2px; }
+  .bars { display: flex; height: 8px; border-radius: 4px; overflow: hidden; }
+  .bars span { flex: 1; }
+  .ticks { position: relative; height: 14px; font-size: 11px; color: #5c5c5c; }
+  .ticks span { position: absolute; top: 1px; transform: translateX(-50%); }
+  .ticks .unit { right: 0; transform: none; }
+  #panel-body { overflow-y: auto; padding: 4px 12px 12px; border-top: 1px solid #ececec; }
+  #panel.folded #panel-body { display: none; }
+  .sub { color: #5c5c5c; font-size: 12px; margin: 6px 0 8px; }
+  .partial-key { display: flex; align-items: center; gap: 8px; font-size: 12px; margin: 0 0 8px; }
+  h2 { font-size: 13px; margin: 12px 0 4px; }
   ol { padding-left: 20px; margin: 0; }
   li { margin: 2px 0; cursor: pointer; }
   li:hover { text-decoration: underline; }
@@ -523,43 +538,99 @@ PAGE = """<!DOCTYPE html>
   #impact-toggle { display: flex; align-items: center; gap: 6px; font-size: 13px; cursor: pointer; }
   .impact-dot { width: 10px; height: 10px; border-radius: 50%; background: #fff;
                 border: 2px solid #1f1f1f; box-sizing: border-box; }
+  @media (max-width: 640px) {
+    #panel { top: auto; left: 0; right: 0; bottom: 0; width: auto; max-height: 55%;
+             border-radius: 12px 12px 0 0; }
+    #panel-head { padding: 6px 14px 4px; }
+    #panel-body { padding: 4px 14px 14px; }
+    /* Clear of the iPhone's home indicator. */
+    #panel { padding-bottom: env(safe-area-inset-bottom, 0px); }
+    li { padding: 4px 0; }
+    /* Keep the attribution clear of the sheet. */
+    .leaflet-bottom { bottom: var(--panel-height, 0px); }
+  }
   /* ?embed: just the map, for a preview inside another page. */
-  body.embed aside { display: none; }
+  body.embed #panel { display: none; }
 </style>
 </head>
 <body>
-<aside>
-  <h1>Road roughness</h1>
-  <p class="sub">__MEASURE__ (mg) normalized to __REF__. Each direction is drawn on its
-  right-hand side. __SUMMARY__</p>
-  <div class="legend" id="legend"></div>
-  <label id="impact-toggle"><input type="checkbox" checked> <span class="impact-dot"></span>
-  IMU clipped at ±16 g (<span id="impact-count"></span>)</label>
-  <h2>Roughest segments</h2>
-  <ol id="roughest"></ol>
-</aside>
 <div id="map"></div>
+<aside id="panel">
+  <div id="panel-head">
+    <h1><button id="panel-toggle" type="button" aria-expanded="true" aria-controls="panel-body">
+      <span>Road roughness</span>
+      <svg class="chevron" viewBox="0 0 20 20" aria-hidden="true"><path d="M5 12.5l5-5 5 5" fill="none"
+        stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    </button></h1>
+    <div class="scale" aria-label="Colour scale in mg">
+      <div class="bars" id="bars"></div>
+      <div class="ticks" id="ticks"></div>
+    </div>
+  </div>
+  <div id="panel-body">
+    <p class="sub">__MEASURE__ (mg) normalized to __REF__. Each direction is drawn on its
+    right-hand side. __SUMMARY__</p>
+    <div class="partial-key" id="partial-key" hidden><svg width="22" height="8"><line x1="1" y1="4" x2="21" y2="4"
+      stroke="#888" stroke-width="4" stroke-dasharray="4 7" stroke-linecap="round"/></svg>partly ridden segment</div>
+    <label id="impact-toggle"><input type="checkbox" checked> <span class="impact-dot"></span>
+    IMU clipped at ±16 g (<span id="impact-count"></span>)</label>
+    <h2>Roughest segments</h2>
+    <ol id="roughest"></ol>
+  </div>
+</aside>
 <script>
 const DATA = __DATA__;
 const EMBED = new URLSearchParams(location.search).has("embed");
 if (EMBED) document.body.classList.add("embed");
-const map = L.map("map", { preferCanvas: true, zoomControl: !EMBED });
+const PHONE = matchMedia("(max-width: 640px)");
+// A wider hit area for fingers: segments are thin lines.
+const renderer = L.canvas({ tolerance: matchMedia("(pointer: coarse)").matches ? 10 : 3 });
+const map = L.map("map", { renderer, zoomControl: false });
+if (!EMBED) L.control.zoom({ position: "topright" }).addTo(map);
 L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}", {
   maxNativeZoom: 16, maxZoom: 19,
   attribution: "Basemap &copy; Esri, HERE, Garmin, &copy; OpenStreetMap contributors · Segments from OpenStreetMap"
 }).addTo(map);
 
-const legend = document.getElementById("legend");
-DATA.classes.forEach((c, i) => {
-  const row = document.createElement("div");
-  row.innerHTML = `<span class="swatch" style="background:${c.color}"></span><span class="num">${c.label} mg</span>`;
-  legend.appendChild(row);
-});
-if (DATA.segments.some(s => s.partial)) {
-  const row = document.createElement("div");
-  row.innerHTML = `<svg width="22" height="8"><line x1="1" y1="4" x2="21" y2="4" stroke="#888" stroke-width="4" stroke-dasharray="4 7" stroke-linecap="round"/></svg><span>partly ridden segment</span>`;
-  legend.appendChild(row);
+const panel = document.getElementById("panel");
+const toggle = document.getElementById("panel-toggle");
+function setFolded(folded) {
+  panel.classList.toggle("folded", folded);
+  toggle.setAttribute("aria-expanded", String(!folded));
+  toggle.title = folded ? "Show details" : "Hide details";
 }
+toggle.onclick = () => setFolded(!panel.classList.contains("folded"));
+setFolded(PHONE.matches);  // on a phone, the map comes first
+new ResizeObserver(() => document.documentElement.style.setProperty(
+  "--panel-height", `${EMBED ? 0 : panel.offsetHeight}px`)).observe(panel);
+// Room around fitted bounds for whatever the panel covers.
+function fitOptions(extra = {}) {
+  const r = panel.getBoundingClientRect();
+  if (EMBED) return { padding: [20, 20], ...extra };
+  return PHONE.matches
+    ? { paddingTopLeft: [20, 20], paddingBottomRight: [20, r.height + 20], ...extra }
+    : { paddingTopLeft: [r.right + 10, 20], paddingBottomRight: [20, 20], ...extra };
+}
+
+const bars = document.getElementById("bars"), ticks = document.getElementById("ticks");
+DATA.classes.forEach((c, i) => {
+  const bar = document.createElement("span");
+  bar.style.background = c.color;
+  bar.title = `${c.label} mg`;
+  bars.appendChild(bar);
+  if (i > 0) {
+    const tick = document.createElement("span");
+    tick.className = "num";
+    tick.style.left = `${(100 * i) / DATA.classes.length}%`;
+    tick.textContent = DATA.breaks[i - 1].toLocaleString();
+    ticks.appendChild(tick);
+  }
+});
+const unit = document.createElement("span");
+unit.className = "unit";
+unit.textContent = "mg";
+ticks.appendChild(unit);
+if (DATA.segments.some(s => s.partial)) document.getElementById("partial-key").hidden = false;
 
 const esc = s => String(s).replace(/[&<>"]/g, ch => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[ch]);
 const describe = s => `<b>${esc(s.name || "Unnamed way")}</b><br>`
@@ -579,7 +650,7 @@ for (const s of DATA.segments) {
   layers[s.id] = line;
 }
 const all = L.featureGroup(Object.values(layers));
-if (DATA.segments.length) map.fitBounds(all.getBounds(), { padding: [20, 20] });
+if (DATA.segments.length) map.fitBounds(all.getBounds(), fitOptions());
 
 const impacts = L.layerGroup(DATA.impacts.map(i =>
   L.circleMarker(i.at, { radius: 5, color: "#1f1f1f", weight: 2, fillColor: "#fff", fillOpacity: 1 })
@@ -598,7 +669,11 @@ const list = document.getElementById("roughest");
 for (const s of DATA.segments.slice(-15).reverse()) {
   const li = document.createElement("li");
   li.innerHTML = `<span class="num">${s.value_mg.toLocaleString()} mg</span> <span class="muted">${esc(s.name || s.id)}</span>`;
-  li.onclick = () => { map.fitBounds(layers[s.id].getBounds(), { maxZoom: 18 }); layers[s.id].openTooltip(); };
+  li.onclick = () => {
+    if (PHONE.matches) setFolded(true);  // the sheet would cover the segment
+    map.fitBounds(layers[s.id].getBounds(), fitOptions({ maxZoom: 18 }));
+    layers[s.id].openTooltip();
+  };
   list.appendChild(li);
 }
 </script>
@@ -651,6 +726,7 @@ def render_page(
         "public": public,
         "reference": reference,
         "classes": [{"color": c, "label": l} for c, l in zip(CLASS_COLORS, class_labels())],
+        "breaks": list(CLASS_BREAKS_MG),
         "segments": segments,
         "impacts": [] if public else list(impacts),
     }
