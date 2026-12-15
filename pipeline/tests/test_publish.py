@@ -8,7 +8,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from pipeline.heatmap import PUBLIC_SEGMENT_FIELDS, SpeedFit, render_page  # noqa: E402
+from pipeline.heatmap import PUBLIC_SEGMENT_FIELDS, render_page  # noqa: E402
+from pipeline.roughness_model import ConditionFit  # noqa: E402
 from pipeline.publish import (  # noqa: E402
     files_to_publish,
     load_credentials,
@@ -43,7 +44,7 @@ SEGMENT = {
     "measured_mg": 650, "speed_kmh": 20.0, "passes": 1, "activities": ["ride"],
     "first_pass": "2026-12-10T20:00:00Z",
 }
-FIT = SpeedFit(0.8, "pooled", 2, 0)
+FIT = ConditionFit(0.8, "pooled", 2, 0)
 
 
 class PublishTests(unittest.TestCase):

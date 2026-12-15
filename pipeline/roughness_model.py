@@ -1,0 +1,207 @@
+"""The roughness model behind the map: one equation, fitted and then solved per segment.
+
+For each pass p (one ride crossing one segment in one direction):
+
+    ln(measured RMS)  =  roughness[segment]                     what the map shows
+                       + ln(motion ratio)                        known: where the sensor is mounted
+                       + b · ln(speed / reference speed)         fitted
+                       + c · (temperature − reference temp)      fitted, once rides allow it
+                       + noise
+
+Terms we know (``known_offset``) are measured on the bike, not fitted. Terms we fit
+(``condition_offset``) share one coefficient across all passes; ``fit_conditions`` estimates
+them by comparing passes over the same segment, which cancels the segment's roughness so it never
+has to be estimated alongside them. With the coefficients known, ``segment_roughness`` solves the
+equation for each segment: the measured value minus every offset, combined over the segment's
+passes with a coverage-weighted median, which shrugs off the odd pothole or bad map match that
+would pull a mean.
+
+A future setup term (tires, pressure, load) is one more offset: known if measured, fitted if not.
+This is the provisional stand-in for the gold model in ``docs/DESIGN.md``.
+
+A pass is a dict with ``log_value`` (ln of the measured RMS in mg, as the sensor read it),
+``log_speed`` (ln m/s), ``temperature_c`` (or None), ``motion_ratio`` (or None when unknown),
+``weight`` (the share of the segment it covered), and ``stroke_id``/``segment_index``/
+``activity_id``.
+"""
+
+from __future__ import annotations
+
+import math
+from collections import defaultdict
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+# DESIGN.md's reference conditions for normalized roughness: 15 mph and 20 °C.
+REFERENCE_SPEED_M_S = 6.7056
+REFERENCE_TEMPERATURE_C = 20.0
+# The coefficients are fitted within segments ridden more than once (either direction) when there
+# are at least this many; otherwise they fall back to a pooled fit across all passes.
+MIN_WITHIN_GROUPS = 10
+# Temperature (the Edge's reading) enters the fit only once the passes come from enough rides
+# over a wide enough range. With fewer, a temperature term would just absorb whatever else
+# differed between the days.
+MIN_TEMPERATURE_ACTIVITIES = 3
+MIN_TEMPERATURE_SPAN_C = 8.0
+
+
+@dataclass(frozen=True)
+class ConditionFit:
+    """The fitted coefficients: b (speed) and c (temperature, or None when not fitted)."""
+
+    speed_exponent: float
+    method: str  # "within-location", "pooled", or "none"
+    pass_count: int
+    group_count: int
+    temperature_coef: float | None = None  # change in ln RMS per °C
+
+
+# --- known terms --------------------------------------------------------------------------------
+
+
+def motion_ratio(ride_setup: dict[str, Any] | None) -> float | None:
+    """The share of the axle's vertical travel the ride's sensor sees, from its ride_setup.json
+    (``setup.resolve_setup`` derives it from the mount position), or None when not known."""
+    if not ride_setup or ride_setup.get("status") != "resolved":
+        return None
+    for sensor in (ride_setup.get("setup") or {}).get("sensors") or ():
+        if sensor.get("sensor") == ride_setup.get("sensor"):
+            ratio = sensor.get("wheel_motion_ratio")
+            return float(ratio) if ratio else None
+    return None
+
+
+def known_offset(p: dict[str, Any]) -> float:
+    """Terms measured on the bike: ln(motion ratio), or 0 when the ratio is unknown (the pass is
+    then used as measured)."""
+    ratio = p.get("motion_ratio")
+    return math.log(ratio) if ratio else 0.0
+
+
+# --- fitted terms -------------------------------------------------------------------------------
+
+
+def condition_offset(p: dict[str, Any], fit: ConditionFit) -> float:
+    """b · ln(speed / reference) + c · (temperature − reference), for the fitted b and c."""
+    offset = fit.speed_exponent * (p["log_speed"] - math.log(REFERENCE_SPEED_M_S))
+    if fit.temperature_coef is not None and p.get("temperature_c") is not None:
+        offset += fit.temperature_coef * (p["temperature_c"] - REFERENCE_TEMPERATURE_C)
+    return offset
+
+
+def temperature_usable(passes: Sequence[dict[str, Any]]) -> bool:
+    with_temperature = [p for p in passes if p.get("temperature_c") is not None]
+    if len({p["activity_id"] for p in with_temperature}) < MIN_TEMPERATURE_ACTIVITIES:
+        return False
+    temperatures = [p["temperature_c"] for p in with_temperature]
+    return max(temperatures) - min(temperatures) >= MIN_TEMPERATURE_SPAN_C
+
+
+def fit_conditions(passes: Sequence[dict[str, Any]]) -> ConditionFit:
+    """Estimate b (and c, when ``temperature_usable``) from the passes.
+
+    A location is a segment regardless of direction, so out-and-back rides pair up. Comparing
+    passes at the same place keeps rough roads that happen to be ridden slowly from biasing b;
+    with too few repeated locations, it falls back to one pooled regression. When temperature is
+    fitted, only passes with a temperature take part.
+    """
+    use_temperature = temperature_usable(passes)
+    if use_temperature:
+        passes = [p for p in passes if p.get("temperature_c") is not None]
+
+    def result(coefs: list[float], method: str, pass_count: int, group_count: int) -> ConditionFit:
+        coef = coefs[1] if use_temperature else None
+        return ConditionFit(coefs[0], method, pass_count, group_count, coef)
+
+    locations: dict[tuple[int, int], list[dict[str, Any]]] = defaultdict(list)
+    for p in passes:
+        locations[(p["stroke_id"], p["segment_index"])].append(p)
+    repeated = [group for group in locations.values() if len(group) >= 2]
+    if len(repeated) >= MIN_WITHIN_GROUPS:
+        rows = [row for group in repeated for row in within_segment_deviations(group, use_temperature)]
+        coefs = _least_squares(rows)
+        if coefs is not None:
+            return result(coefs, "within-location", len(rows), len(repeated))
+    if len(passes) >= 2:
+        coefs = _least_squares(within_segment_deviations(passes, use_temperature))
+        if coefs is not None:
+            return result(coefs, "pooled", len(passes), 0)
+    return ConditionFit(0.0, "none", len(passes), 0)
+
+
+def within_segment_deviations(group: Sequence[dict[str, Any]], use_temperature: bool):
+    """Each pass's difference from its group's weighted average, as (x, y, weight) rows.
+
+    Within one segment the roughness term is the same for every pass, so subtracting the
+    average cancels it: what is left says how much faster (or warmer) this pass was than the
+    others there, and how much higher it read. The response has the known offsets removed.
+    Given all passes at once (the pooled fallback), it only removes the overall mean.
+    """
+
+    def xs(p: dict[str, Any]) -> list[float]:
+        return [p["log_speed"], p["temperature_c"]] if use_temperature else [p["log_speed"]]
+
+    def y(p: dict[str, Any]) -> float:
+        return p["log_value"] - known_offset(p)
+
+    weights = [p.get("weight", 1.0) for p in group]
+    x_means = [weighted_mean(column, weights) for column in zip(*(xs(p) for p in group))]
+    y_mean = weighted_mean([y(p) for p in group], weights)
+    return [
+        ([v - m for v, m in zip(xs(p), x_means)], y(p) - y_mean, p.get("weight", 1.0)) for p in group
+    ]
+
+
+def _least_squares(rows: Sequence[tuple[Sequence[float], float, float]]) -> list[float] | None:
+    """Weighted coefficients of y on already-centred x columns (no intercept), or None if
+    singular. Rows are (x, y, weight)."""
+    k = len(rows[0][0])
+    xtx = [[sum(w * x[i] * x[j] for x, _, w in rows) for j in range(k)] for i in range(k)]
+    xty = [sum(w * x[i] * y for x, y, w in rows) for i in range(k)]
+    # Gauss-Jordan elimination with partial pivoting; k is 1 or 2.
+    m = [row + [b] for row, b in zip(xtx, xty)]
+    for col in range(k):
+        pivot = max(range(col, k), key=lambda r: abs(m[r][col]))
+        if abs(m[pivot][col]) <= 1e-12:
+            return None
+        m[col], m[pivot] = m[pivot], m[col]
+        for r in range(k):
+            if r != col:
+                factor = m[r][col] / m[col][col]
+                m[r] = [a - factor * b for a, b in zip(m[r], m[col])]
+    return [m[i][k] / m[i][i] for i in range(k)]
+
+
+# --- solving for each segment -------------------------------------------------------------------
+
+
+def pass_roughness_log(p: dict[str, Any], fit: ConditionFit) -> float:
+    """One pass's estimate of its segment's ln roughness: the equation solved for that term."""
+    return p["log_value"] - known_offset(p) - condition_offset(p, fit)
+
+
+def segment_roughness(passes: Sequence[dict[str, Any]], fit: ConditionFit) -> float:
+    """A segment's roughness in mg at the axle and reference conditions."""
+    return math.exp(weighted_median((pass_roughness_log(p, fit), p.get("weight", 1.0)) for p in passes))
+
+
+# --- weighted statistics ------------------------------------------------------------------------
+
+
+def weighted_mean(values: Sequence[float], weights: Sequence[float]) -> float:
+    return sum(v * w for v, w in zip(values, weights)) / sum(weights)
+
+
+def weighted_median(pairs: Iterable[tuple[float, float]]) -> float:
+    """Median of (value, weight) pairs; with equal weights, the ordinary median."""
+    items = sorted(pairs)
+    half = sum(w for _, w in items) / 2
+    cumulative = 0.0
+    for i, (value, weight) in enumerate(items):
+        cumulative += weight
+        if math.isclose(cumulative, half, rel_tol=1e-9, abs_tol=1e-12) and i + 1 < len(items):
+            return (value + items[i + 1][0]) / 2
+        if cumulative > half:
+            return value
+    return items[-1][0]

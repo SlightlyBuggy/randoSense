@@ -1,16 +1,13 @@
 #!/usr/bin/env python3
 """Draw a roughness map from segment passes: one line per segment and direction, coloured by
-Packet v1 vibration RMS normalized to a reference speed (and temperature, once rides cover
-enough of a range), with dots where the IMU clipped.
+Packet v1 vibration RMS scaled to the axle and normalized to a reference speed (and temperature,
+once rides cover enough of a range), with dots where the IMU clipped.
 
-A provisional stand-in for the gold model in ``docs/DESIGN.md``: the setup term is left out
-except for the mount position, and the speed exponent is fitted from the passes given. Each
-pass's median log RMS is first scaled to the axle by its ride's wheel motion ratio (a sensor on
-a swing arm moves only that share of the axle's travel; see ``setup.resolve_setup``), then moved
-to the reference speed with that exponent, and a segment's value is the
-median over its passes, each weighted by the share of the segment it covered (a ride that turns
-off halfway still counts, at half weight). Segments that no pass covered at least half of are
-drawn dashed: their value rests on short stretches. Reads ``segment_passes.csv`` from each run directory and the segment
+The values come from ``pipeline.roughness_model``: each segment's roughness at the axle, at the
+reference speed and temperature, with the corrections fitted from the passes given. Each pass is
+weighted by the share of the segment it covered (a ride that turns off halfway still counts, at
+half weight). Segments that no pass covered at least half of are drawn dashed: their value rests
+on short stretches. Reads ``segment_passes.csv`` from each run directory and the segment
 geometry from ``network.sqlite``, and writes one self-contained HTML page. The page embeds ride
 locations, so keep it with the other generated output.
 
@@ -29,7 +26,6 @@ import json
 import math
 import os
 import sqlite3
-import statistics
 from array import array
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
@@ -39,10 +35,19 @@ from typing import Any
 
 from pipeline.network import EARTH_RADIUS_M, Network, polyline_lengths, step_m
 from pipeline.ride_setup import read_ride_setup
+from pipeline.roughness_model import (
+    MIN_TEMPERATURE_ACTIVITIES,
+    MIN_TEMPERATURE_SPAN_C,
+    REFERENCE_SPEED_M_S,
+    REFERENCE_TEMPERATURE_C,
+    ConditionFit,
+    fit_conditions,
+    motion_ratio,
+    segment_roughness,
+    weighted_mean,
+    weighted_median,
+)
 
-# DESIGN.md's reference conditions for normalized roughness: 15 mph and 20 °C.
-REFERENCE_SPEED_M_S = 6.7056
-REFERENCE_TEMPERATURE_C = 20.0
 # The Packet v1 measure each --band choice maps (segment_passes.csv columns, in g). Rides
 # recorded before Packet v1 have none of them and add nothing to the map.
 BANDS = {
@@ -58,15 +63,7 @@ LOG_G_TO_MG = math.log(1000.0)
 MIN_COVERAGE = 0.1
 FULL_COVERAGE = 0.5
 MIN_MOVING_POINTS = 3
-# The exponent is fitted within locations ridden more than once (either direction) when there
-# are at least this many; otherwise it falls back to a pooled fit across all passes.
-MIN_WITHIN_GROUPS = 10
-# Temperature (the Edge's reading) enters the fit only once the passes come from enough rides
-# over a wide enough range. With fewer, a temperature term would just absorb whatever else
-# differed between the days.
-MIN_TEMPERATURE_ACTIVITIES = 3
-MIN_TEMPERATURE_SPAN_C = 8.0
-# Class bounds in mg at the reference speed (provisional, fixed so maps stay comparable across
+# Class bounds in mg at the axle and reference speed (provisional, fixed so maps stay comparable across
 # rides; they spread the first Packet v1 ride's combined-band values over all six classes), and
 # one colour per class, cool for smooth and warm for rough. The colours are the stops
 # of Garmin's own gradient scale (blue, light blue, green, yellow, orange, red), so the map
@@ -91,42 +88,18 @@ DEFAULT_PRIVACY_PATH = Path("~/.config/randosense/privacy.json")
 DEFAULT_PUBLIC_OUTPUT = Path("pipeline/output/public/index.html")
 
 
-@dataclass(frozen=True)
-class SpeedFit:
-    exponent: float
-    method: str  # "within-location", "pooled", or "none"
-    pass_count: int
-    group_count: int
-    # Change in ln RMS per °C, or None when temperature was not fitted.
-    temperature_coef: float | None = None
-
-
-def motion_ratio(ride_setup: dict[str, Any] | None) -> float | None:
-    """The ride's sensor's wheel motion ratio, or None when it is not known."""
-    if not ride_setup or ride_setup.get("status") != "resolved":
-        return None
-    for sensor in (ride_setup.get("setup") or {}).get("sensors") or ():
-        if sensor.get("sensor") == ride_setup.get("sensor"):
-            ratio = sensor.get("wheel_motion_ratio")
-            return float(ratio) if ratio else None
-    return None
-
-
 def load_passes(
     run_directories: Sequence[Path],
     network_version: str,
     band: str = DEFAULT_BAND,
     motion_ratios: dict[Path, float | None] | None = None,
 ) -> list[dict[str, Any]]:
-    """Usable passes from every run, as dicts with parsed numbers (log values in mg).
-
-    A run with a motion ratio has its values scaled to the axle; others are left as measured.
-    """
+    """Usable passes from every run, in the form ``pipeline.roughness_model`` takes: log
+    values in mg as measured, with each run's motion ratio (None when not known) alongside."""
     value_column = BANDS[band][0]
     passes = []
     for run_directory in run_directories:
         ratio = (motion_ratios or {}).get(run_directory)
-        log_ratio = math.log(ratio) if ratio else 0.0
         with (run_directory / "segment_passes.csv").open(newline="", encoding="utf-8") as handle:
             for row in csv.DictReader(handle):
                 if row["network_version"] != network_version:
@@ -154,7 +127,7 @@ def load_passes(
                             if row.get("mean_temperature_c")
                             else None
                         ),
-                        "log_value": float(row[value_column]) + LOG_G_TO_MG - log_ratio,
+                        "log_value": float(row[value_column]) + LOG_G_TO_MG,
                         "motion_ratio": ratio,
                         "weight": min(float(row["segment_coverage"]), 1.0),
                         "segment_length_m": float(row["segment_length_m"] or 0) or None,
@@ -202,103 +175,6 @@ def load_impacts(run_directories: Sequence[Path]) -> list[dict[str, Any]]:
                     }
                 )
     return impacts
-
-
-def weighted_mean(values: Sequence[float], weights: Sequence[float]) -> float:
-    return sum(v * w for v, w in zip(values, weights)) / sum(weights)
-
-
-def weighted_median(pairs: Iterable[tuple[float, float]]) -> float:
-    """Median of (value, weight) pairs; with equal weights, the ordinary median."""
-    items = sorted(pairs)
-    half = sum(w for _, w in items) / 2
-    cumulative = 0.0
-    for i, (value, weight) in enumerate(items):
-        cumulative += weight
-        if math.isclose(cumulative, half, rel_tol=1e-9, abs_tol=1e-12) and i + 1 < len(items):
-            return (value + items[i + 1][0]) / 2
-        if cumulative > half:
-            return value
-    return items[-1][0]
-
-
-def _least_squares(rows: Sequence[tuple[Sequence[float], float, float]]) -> list[float] | None:
-    """Weighted coefficients of y on already-centred x columns (no intercept), or None if
-    singular. Rows are (x, y, weight)."""
-    k = len(rows[0][0])
-    xtx = [[sum(w * x[i] * x[j] for x, _, w in rows) for j in range(k)] for i in range(k)]
-    xty = [sum(w * x[i] * y for x, y, w in rows) for i in range(k)]
-    # Gauss-Jordan elimination with partial pivoting; k is 1 or 2.
-    m = [row + [b] for row, b in zip(xtx, xty)]
-    for col in range(k):
-        pivot = max(range(col, k), key=lambda r: abs(m[r][col]))
-        if abs(m[pivot][col]) <= 1e-12:
-            return None
-        m[col], m[pivot] = m[pivot], m[col]
-        for r in range(k):
-            if r != col:
-                factor = m[r][col] / m[col][col]
-                m[r] = [a - factor * b for a, b in zip(m[r], m[col])]
-    return [m[i][k] / m[i][i] for i in range(k)]
-
-
-def _centred(group: Sequence[dict[str, Any]], use_temperature: bool):
-    def xs(p: dict[str, Any]) -> list[float]:
-        return [p["log_speed"], p["temperature_c"]] if use_temperature else [p["log_speed"]]
-
-    weights = [p.get("weight", 1.0) for p in group]
-    means = [weighted_mean(col, weights) for col in zip(*(xs(p) for p in group))]
-    my = weighted_mean([p["log_value"] for p in group], weights)
-    return [([v - m for v, m in zip(xs(p), means)], p["log_value"] - my, p.get("weight", 1.0)) for p in group]
-
-
-def temperature_usable(passes: Sequence[dict[str, Any]]) -> bool:
-    with_temperature = [p for p in passes if p.get("temperature_c") is not None]
-    if len({p["activity_id"] for p in with_temperature}) < MIN_TEMPERATURE_ACTIVITIES:
-        return False
-    temperatures = [p["temperature_c"] for p in with_temperature]
-    return max(temperatures) - min(temperatures) >= MIN_TEMPERATURE_SPAN_C
-
-
-def fit_speed_exponent(passes: Sequence[dict[str, Any]]) -> SpeedFit:
-    """Fit ln value = location effect + exponent · ln speed [+ coef · temperature].
-
-    A location is a segment regardless of direction, so out-and-back rides pair up. Comparing
-    passes at the same place keeps rough roads that happen to be ridden slowly from biasing the
-    exponent; with too few repeated locations, it falls back to one pooled regression. The
-    temperature term is included only when ``temperature_usable`` allows it, and then only
-    passes with a temperature take part in the fit.
-    """
-    use_temperature = temperature_usable(passes)
-    if use_temperature:
-        passes = [p for p in passes if p.get("temperature_c") is not None]
-
-    def result(coefs: list[float], method: str, pass_count: int, group_count: int) -> SpeedFit:
-        coef = coefs[1] if use_temperature else None
-        return SpeedFit(coefs[0], method, pass_count, group_count, coef)
-
-    groups: dict[tuple[int, int], list[dict[str, Any]]] = defaultdict(list)
-    for p in passes:
-        groups[(p["stroke_id"], p["segment_index"])].append(p)
-    repeated = [g for g in groups.values() if len(g) >= 2]
-    if len(repeated) >= MIN_WITHIN_GROUPS:
-        rows = [row for group in repeated for row in _centred(group, use_temperature)]
-        coefs = _least_squares(rows)
-        if coefs is not None:
-            return result(coefs, "within-location", len(rows), len(repeated))
-    if len(passes) >= 2:
-        coefs = _least_squares(_centred(passes, use_temperature))
-        if coefs is not None:
-            return result(coefs, "pooled", len(passes), 0)
-    return SpeedFit(0.0, "none", len(passes), 0)
-
-
-def normalized_log(p: dict[str, Any], fit: SpeedFit) -> float:
-    """A pass's log value moved to the reference speed and, if fitted, reference temperature."""
-    value = p["log_value"] - fit.exponent * (p["log_speed"] - math.log(REFERENCE_SPEED_M_S))
-    if fit.temperature_coef is not None and p.get("temperature_c") is not None:
-        value -= fit.temperature_coef * (p["temperature_c"] - REFERENCE_TEMPERATURE_C)
-    return value
 
 
 # --- geometry ---------------------------------------------------------------------------------
@@ -419,7 +295,7 @@ def roughness_class(value_mg: float) -> int:
 
 
 def build_segments(
-    passes: Sequence[dict[str, Any]], fit: SpeedFit, strokes: dict[int, StrokeGeometry]
+    passes: Sequence[dict[str, Any]], fit: ConditionFit, strokes: dict[int, StrokeGeometry]
 ) -> list[dict[str, Any]]:
     by_segment: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for p in passes:
@@ -449,7 +325,7 @@ def build_segments(
         if reverse:
             pieces.reverse()
         line = drawn(0.0, step)
-        value = math.exp(weighted_median((normalized_log(p, fit), p.get("weight", 1.0)) for p in group))
+        value = segment_roughness(group, fit)
         weights = [p.get("weight", 1.0) for p in group]
         segments.append(
             {
@@ -733,7 +609,7 @@ for (const s of DATA.segments.slice(-15).reverse()) {
 
 def render_page(
     segments: list[dict[str, Any]],
-    fit: SpeedFit,
+    fit: ConditionFit,
     activity_ids: Sequence[str],
     impacts: Sequence[dict[str, Any]] = (),
     band: str = DEFAULT_BAND,
@@ -749,7 +625,7 @@ def render_page(
             if fit.method == "within-location"
             else f"{fit.pass_count} passes, pooled"
         )
-        fit_text = f"Speed exponent {fit.exponent:.2f} ({basis})."
+        fit_text = f"Speed exponent {fit.speed_exponent:.2f} ({basis})."
         if fit.temperature_coef is not None:
             reference += f" and {REFERENCE_TEMPERATURE_C:.0f} °C"
             percent = (math.exp(fit.temperature_coef) - 1) * 100
@@ -823,7 +699,7 @@ def build_map(
         1 for run in run_directories if setups[run] is None and run_activity_id(run) in contributing
     )
     uncorrected = sorted({p["activity_id"] for p in passes if p["motion_ratio"] is None})
-    fit = fit_speed_exponent(passes)
+    fit = fit_conditions(passes)
     strokes = load_strokes(network_path, (p["stroke_id"] for p in passes))
     segments = build_segments(passes, fit, strokes)
     activity_ids = sorted({p["activity_id"] for p in passes})
@@ -848,7 +724,7 @@ def build_map(
         "unknown_setup_count": unknown_setup,
         "uncorrected_activity_ids": uncorrected,
         "activity_ids": activity_ids,
-        "speed_exponent": fit.exponent,
+        "speed_exponent": fit.speed_exponent,
         "speed_fit": fit.method,
         "temperature_coef": fit.temperature_coef,
         "impact_count": len(impacts),

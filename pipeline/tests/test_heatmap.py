@@ -12,13 +12,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from pipeline.heatmap import (  # noqa: E402
-    REFERENCE_SPEED_M_S,
-    REFERENCE_TEMPERATURE_C,
     build_map,
-    fit_speed_exponent,
     load_passes,
-    motion_ratio,
-    weighted_median,
     PUBLIC_SEGMENT_FIELDS,
     PrivacyArea,
     PrivacyRules,
@@ -26,12 +21,20 @@ from pipeline.heatmap import (  # noqa: E402
     distance_to_polyline_m,
     load_privacy_rules,
     touches_area,
-    normalized_log,
     offset_right,
     roughness_class,
     slice_polyline,
 )
 from pipeline.map_match import MATCHED_RECORD_COLUMNS  # noqa: E402
+from pipeline.roughness_model import (  # noqa: E402
+    REFERENCE_SPEED_M_S,
+    REFERENCE_TEMPERATURE_C,
+    ConditionFit,
+    fit_conditions,
+    motion_ratio,
+    pass_roughness_log,
+    weighted_median,
+)
 from pipeline.network import Network, build_network  # noqa: E402
 from pipeline.segments import PASS_COLUMNS  # noqa: E402
 from pipeline.tests.test_network import DEG_M, osm_xml  # noqa: E402
@@ -59,7 +62,7 @@ def make_pass(
     }
 
 
-class SpeedFitTests(unittest.TestCase):
+class ConditionFitTests(unittest.TestCase):
     def test_within_location_fit_ignores_rough_slow_confounding(self) -> None:
         # Each location's roughness differs, and rougher places are ridden slower; within a
         # location the value follows speed^0.7. A pooled fit would be pulled well below 0.7.
@@ -70,10 +73,27 @@ class SpeedFitTests(unittest.TestCase):
             for direction, factor in (("f", 1.0), ("r", 1.3)):
                 speed = base_speed * factor
                 passes.append(make_pass(10, i, direction, speed, roughness * speed**0.7))
-        fit = fit_speed_exponent(passes)
+        fit = fit_conditions(passes)
         self.assertEqual(fit.method, "within-location")
         self.assertEqual(fit.group_count, 12)
-        self.assertAlmostEqual(fit.exponent, 0.7, places=6)
+        self.assertAlmostEqual(fit.speed_exponent, 0.7, places=6)
+
+    def test_known_offsets_come_out_before_the_fit(self) -> None:
+        # Two mounts on the same 12 locations: the second sees 0.8 of the axle's travel and is
+        # ridden faster. Without removing the ratio first, the fit would blame the lower readings
+        # on speed and land well below 0.7.
+        passes = []
+        for i in range(12):
+            roughness = 300 * (1 + i)
+            for ride, speed, ratio in (("a", 5.0 + 0.1 * i, 1.0), ("b", 8.0 + 0.1 * i, 0.8)):
+                p = make_pass(10, i, "f", speed, roughness * speed**0.7 * ratio, activity=ride)
+                passes.append(dict(p, motion_ratio=ratio))
+        fit = fit_conditions(passes)
+        self.assertAlmostEqual(fit.speed_exponent, 0.7, places=6)
+        for p in passes:  # both mounts solve to the same roughness
+            self.assertAlmostEqual(
+                pass_roughness_log(p, fit), math.log(300 * (1 + p["segment_index"]) * REFERENCE_SPEED_M_S**0.7)
+            )
 
     def test_fits_temperature_alongside_speed(self) -> None:
         # Three rides at 5, 12 and 20 °C over the same 12 locations; value follows speed^0.8 and
@@ -84,11 +104,11 @@ class SpeedFitTests(unittest.TestCase):
                 speed = 5.0 + ((i * 7 + len(ride) + int(temperature)) % 5)
                 value = 400 * (1 + i) * speed**0.8 * math.exp(-0.01 * temperature)
                 passes.append(make_pass(10, i, "f", speed, value, temperature, ride))
-        fit = fit_speed_exponent(passes)
+        fit = fit_conditions(passes)
         self.assertEqual(fit.method, "within-location")
-        self.assertAlmostEqual(fit.exponent, 0.8, places=6)
+        self.assertAlmostEqual(fit.speed_exponent, 0.8, places=6)
         self.assertAlmostEqual(fit.temperature_coef, -0.01, places=6)
-        moved = normalized_log(passes[0], fit)
+        moved = pass_roughness_log(passes[0], fit)
         expected = math.log(400 * REFERENCE_SPEED_M_S**0.8 * math.exp(-0.01 * REFERENCE_TEMPERATURE_C))
         self.assertAlmostEqual(moved, expected, places=6)
 
@@ -99,15 +119,15 @@ class SpeedFitTests(unittest.TestCase):
             for i in range(12):
                 speed = 5.0 + (i % 3) + (1.5 if ride == "b" else 0.0)
                 passes.append(make_pass(10, i, "f", speed, 300 * (1 + i) * speed**0.7, temperature, ride))
-        fit = fit_speed_exponent(passes)
+        fit = fit_conditions(passes)
         self.assertIsNone(fit.temperature_coef)
-        self.assertAlmostEqual(fit.exponent, 0.7, places=6)
+        self.assertAlmostEqual(fit.speed_exponent, 0.7, places=6)
 
     def test_falls_back_to_pooled_without_repeats(self) -> None:
         passes = [make_pass(10, i, "f", 4.0 + i, 100 * (4.0 + i) ** 0.5) for i in range(5)]
-        fit = fit_speed_exponent(passes)
+        fit = fit_conditions(passes)
         self.assertEqual(fit.method, "pooled")
-        self.assertAlmostEqual(fit.exponent, 0.5, places=6)
+        self.assertAlmostEqual(fit.speed_exponent, 0.5, places=6)
 
     def test_weights_passes_by_coverage(self) -> None:
         # Every location agrees on exponent 1 except one sliver pass, which would pull an
@@ -118,8 +138,8 @@ class SpeedFitTests(unittest.TestCase):
                 passes.append(make_pass(10, i, "f", speed, 600 * speed))
         sliver = make_pass(10, 0, "f", 8.0, 600 * 4.0 / 20)
         passes.append(dict(sliver, weight=0.01))
-        self.assertAlmostEqual(fit_speed_exponent(passes).exponent, 1.0, delta=0.02)
-        self.assertLess(fit_speed_exponent([dict(p, weight=1.0) for p in passes]).exponent, 0.9)
+        self.assertAlmostEqual(fit_conditions(passes).speed_exponent, 1.0, delta=0.02)
+        self.assertLess(fit_conditions([dict(p, weight=1.0) for p in passes]).speed_exponent, 0.9)
 
     def test_weighted_median(self) -> None:
         self.assertEqual(weighted_median([(1, 1), (2, 1), (3, 1)]), 2)
@@ -129,8 +149,8 @@ class SpeedFitTests(unittest.TestCase):
         self.assertEqual(weighted_median([(5, 0.3)]), 5)
 
     def test_no_fit_from_a_single_pass(self) -> None:
-        fit = fit_speed_exponent([make_pass(10, 0, "f", 5.0, 500)])
-        self.assertEqual((fit.method, fit.exponent), ("none", 0.0))
+        fit = fit_conditions([make_pass(10, 0, "f", 5.0, 500)])
+        self.assertEqual((fit.method, fit.speed_exponent), ("none", 0.0))
 
 
 class GeometryTests(unittest.TestCase):
@@ -299,9 +319,13 @@ class BuildMapTests(unittest.TestCase):
             self.assertEqual(summary["uncorrected_activity_ids"], ["unknown"])
             self.assertIn("1 ride not scaled to the axle", (root / "map.html").read_text(encoding="utf-8"))
             # The sensor moved half as much as the axle: 500 mg measured is 1,000 mg at the axle.
-            passes = load_passes(runs[:1], version, motion_ratios={runs[0]: 0.5})
-            self.assertAlmostEqual(math.exp(passes[0]["log_value"]), 1000.0)
-            self.assertAlmostEqual(math.exp(load_passes(runs[:1], version)[0]["log_value"]), 500.0)
+            # The value stays as measured; the ratio travels with the pass.
+            [p] = load_passes(runs[:1], version, motion_ratios={runs[0]: 0.5})
+            self.assertAlmostEqual(math.exp(p["log_value"]), 500.0)
+            self.assertEqual(p["motion_ratio"], 0.5)
+            self.assertAlmostEqual(math.exp(pass_roughness_log(p, ConditionFit(0.0, "none", 1, 0))), 1000.0)
+            [p] = load_passes(runs[:1], version)
+            self.assertAlmostEqual(math.exp(pass_roughness_log(p, ConditionFit(0.0, "none", 1, 0))), 500.0)
 
     def test_motion_ratio_comes_from_the_rides_own_sensor(self) -> None:
         setup = {"status": "resolved", "sensor": "b", "setup": {"sensors": [
