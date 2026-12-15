@@ -8,6 +8,8 @@ Layout:
     network/<version>/<extract>.osm.pbf             the OSM extract it was built from
     valhalla/<tileset>/<file>                       Valhalla's tiles and config; <tileset> is the
                                                     tile file's timestamp, which map matching records
+    gold/                                           the private map, the public page, and the manifest
+                                                    of what they were built from (pipeline.gold)
 
 Silver depends on the exact Valhalla tileset and network version, so the cluster serves the very
 tiles and uses the very network that local runs use: they are built once on a computer and pushed
@@ -20,6 +22,7 @@ Pushing and pulling compare content (MD5, the objects' ETag) and move only what 
     python -m pipeline.derived push-valhalla <directory with valhalla_tiles.tar>
     python -m pipeline.derived pull-silver                 # into pipeline/output/
     python -m pipeline.derived push-silver
+    python -m pipeline.derived pull-gold                   # the private map into pipeline/output/gold/
 """
 
 from __future__ import annotations
@@ -193,7 +196,7 @@ def main(argv: Iterable[str] | None = None) -> int:
     parser.add_argument("--r2-env", type=Path, default=DEFAULT_R2_ENV,
                         help="env file with the bucket's credentials, used for any not in the environment")
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("push-silver", "pull-silver"):
+    for name in ("push-silver", "pull-silver", "pull-gold"):
         command = commands.add_parser(name)
         command.add_argument("output_dir", type=Path, nargs="?", default=DEFAULT_OUTPUT)
     command = commands.add_parser("push-network")
@@ -214,6 +217,8 @@ def main(argv: Iterable[str] | None = None) -> int:
         print(f"{push_silver(bucket, args.output_dir)} silver files pushed")
     elif args.command == "pull-silver":
         print(f"{pull_silver(bucket, args.output_dir, print)} silver files pulled")
+    elif args.command == "pull-gold":
+        print(f"{pull_prefix(bucket, 'gold/', args.output_dir / 'gold', print)} gold files pulled")
     elif args.command == "push-network":
         print(f"network {push_network(bucket, args.network, args.extract)} in {args.bucket}")
     elif args.command == "pull-network":

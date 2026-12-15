@@ -21,7 +21,8 @@ from pipeline.update import update  # noqa: E402
 class MemoryBucket:
     """The parts of pipeline.r2.Bucket the pipeline uses, in memory."""
 
-    def __init__(self) -> None:
+    def __init__(self, bucket: str = "memory") -> None:
+        self.bucket = bucket
         self.data: dict[str, bytes] = {}
         self.downloads: list[str] = []
         self.puts: list[str] = []

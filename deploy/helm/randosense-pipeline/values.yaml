@@ -1,6 +1,6 @@
 image:
   repository: myersc6535/randosense-pipeline
-  tag: "0.2.1"
+  tag: "0.3.1"
 
 garminSync:
   enabled: true
@@ -52,3 +52,20 @@ update:
   resources:
     limits: {cpu: "1", memory: 1Gi}
     requests: {cpu: 50m, memory: 256Mi}
+
+# Silver → gold: the private map and the public page, published to randosense-web (pipeline.gold).
+# Rebuilds only when its inputs changed. Pause it (make -C pipeline pause-map) before publishing
+# by hand: only one side should publish at a time.
+gold:
+  enabled: true
+  # Ten minutes after each update.
+  schedule: "25,55 * * * *"
+  # Secret (created out of band) with key privacy.json: the privacy areas and zones the public
+  # page is cut by. Never committed; the page refuses to build without them.
+  privacySecretName: randosense-privacy
+  # Secret with keys endpoint, access_key_id, secret_access_key: an R2 token with object read and
+  # write on randosense-web only.
+  webSecretName: randosense-web-r2
+  resources:
+    limits: {cpu: 500m, memory: 512Mi}
+    requests: {cpu: 20m, memory: 128Mi}

@@ -1,0 +1,58 @@
+{{- if .Values.gold.enabled }}
+{{- $name := printf "%s-gold" (include "randosense-pipeline.fullname" .) }}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "randosense-pipeline.labels" . | nindent 4 }}
+spec:
+  schedule: {{ .Values.gold.schedule | quote }}
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 600
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 900
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata:
+          labels:
+            {{- include "randosense-pipeline.labels" . | nindent 12 }}
+            app.kubernetes.io/component: gold
+        spec:
+          automountServiceAccountToken: false
+          restartPolicy: Never
+          securityContext:
+            fsGroup: 65534  # lets the non-root container read the privacy file
+          volumes:
+            - name: work
+              emptyDir: {sizeLimit: 2Gi}
+            - name: privacy
+              secret:
+                secretName: {{ .Values.gold.privacySecretName }}
+                defaultMode: 0440
+          containers:
+            - name: gold
+              image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+              args: [pipeline.gold, --derived, --publish, --output-dir, /work/output,
+                     --privacy, /etc/randosense/privacy.json]
+              env:
+                - name: HOME
+                  value: /work
+                {{- include "randosense-pipeline.r2Env" (list "RANDOSENSE_BRONZE" .Values.readerSecretName) | nindent 16 }}
+                {{- include "randosense-pipeline.r2Env" (list "RANDOSENSE_DERIVED" .Values.derivedSecretName) | nindent 16 }}
+                {{- include "randosense-pipeline.r2Env" (list "RANDOSENSE_WEB" .Values.gold.webSecretName) | nindent 16 }}
+              securityContext:
+                {{- include "randosense-pipeline.securityContext" . | nindent 16 }}
+              volumeMounts:
+                - name: work
+                  mountPath: /work
+                - name: privacy
+                  mountPath: /etc/randosense
+                  readOnly: true
+              resources:
+                {{- toYaml .Values.gold.resources | nindent 16 }}
+{{- end }}

@@ -12,26 +12,27 @@ never uploaded to the bucket by hand: phone photos carry the GPS position they w
 every JPEG is stripped of its metadata (EXIF, XMP, comments, appended preview images) on the way
 up, and refused if anything resembling metadata survives.
 
-Credentials come from the environment (``CLOUDFLARE_ACCOUNT_ID``, ``CLOUDFLARE_API_TOKEN``),
-or from ``~/.config/randosense/cloudflare.env`` when they are not set. They are never printed.
+Uploads go through R2's S3 API with a token limited to that one bucket (``pipeline.r2``:
+``R2_RANDOSENSE_WEB_*`` or the generic variables, else ``~/.config/randosense/r2-web.env``), so
+the cluster's map job can publish without an account-wide key. Files whose content is already in
+the bucket are not uploaded again. Credentials are never printed.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
-import os
 import re
-import urllib.error
-import urllib.parse
-import urllib.request
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from pathlib import Path
+from typing import Any
+
+from pipeline.r2 import Bucket, R2Error
 
 DEFAULT_BUCKET = "randosense-web"
 DEFAULT_SOURCE = Path("pipeline/output/public")
-DEFAULT_CREDENTIALS = Path("~/.config/randosense/cloudflare.env")
-API = "https://api.cloudflare.com/client/v4/accounts/{account}/r2/buckets/{bucket}/objects/{key}"
+DEFAULT_R2_ENV = Path("~/.config/randosense/r2-web.env")
 CONTENT_TYPES = {
     ".html": "text/html; charset=utf-8",
     ".json": "application/json",
@@ -82,22 +83,6 @@ def publishable_bytes(path: Path) -> bytes:
     return clean
 
 
-def load_credentials(path: Path) -> tuple[str, str]:
-    account = os.environ.get("CLOUDFLARE_ACCOUNT_ID")
-    token = os.environ.get("CLOUDFLARE_API_TOKEN")
-    if not (account and token) and path.expanduser().exists():
-        for line in path.expanduser().read_text(encoding="utf-8").splitlines():
-            name, _, value = line.strip().partition("=")
-            value = value.strip().strip("'\"")
-            if name == "CLOUDFLARE_ACCOUNT_ID" and not account:
-                account = value
-            elif name == "CLOUDFLARE_API_TOKEN" and not token:
-                token = value
-    if not (account and token):
-        raise ValueError(f"set CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN, or put them in {path}")
-    return account, token
-
-
 def check_public_page(path: Path) -> None:
     """Refuse a page that was not built with --public."""
     match = re.search(r"const DATA = (.*);\n", path.read_text(encoding="utf-8"))
@@ -123,44 +108,42 @@ def files_to_publish(source: Path) -> list[Path]:
     return files
 
 
-def upload(account: str, token: str, bucket: str, key: str, path: Path, data: bytes) -> None:
-    url = API.format(account=account, bucket=bucket, key=urllib.parse.quote(key))
-    request = urllib.request.Request(
-        url,
-        data=data,
-        headers={"Authorization": f"Bearer {token}", "Content-Type": CONTENT_TYPES[path.suffix]},
-        method="PUT",
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=60) as response:
-            body = json.load(response)
-    except urllib.error.HTTPError as error:
-        raise RuntimeError(f"upload of {key} failed: HTTP {error.code} {error.read()[:300]!r}") from None
-    if not body.get("success"):
-        raise RuntimeError(f"upload of {key} failed: {body.get('errors')}")
+def publish(bucket: Any, source: Path, log: Callable[[str], None] = print, dry_run: bool = False) -> int:
+    """Check every file, then upload those whose content differs from the bucket's. Returns the
+    number uploaded (with dry_run, the number that would be)."""
+    files = files_to_publish(source)
+    remote = {o["key"]: o["etag"] for o in bucket.objects("")}
+    uploaded = 0
+    for path in files:
+        key = path.relative_to(source).as_posix()
+        data = publishable_bytes(path)
+        if remote.get(key) == hashlib.md5(data).hexdigest():  # noqa: S324 - R2's ETag
+            continue
+        uploaded += 1
+        if dry_run:
+            log(f"would upload {key} ({len(data):,} bytes)")
+            continue
+        bucket.put(key, data, CONTENT_TYPES[path.suffix])
+        stripped = " (metadata stripped)" if path.suffix == ".jpg" else ""
+        log(f"uploaded {key} ({len(data):,} bytes){stripped} to r2://{bucket.bucket}/{key}")
+    return uploaded
 
 
 def main(argv: Iterable[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("source", type=Path, nargs="?", default=DEFAULT_SOURCE, help="public page directory")
     parser.add_argument("--bucket", default=DEFAULT_BUCKET)
-    parser.add_argument("--credentials", type=Path, default=DEFAULT_CREDENTIALS)
-    parser.add_argument("--dry-run", action="store_true", help="check the files without uploading")
+    parser.add_argument("--r2-env", type=Path, default=DEFAULT_R2_ENV,
+                        help="env file with the bucket's credentials, used for any not in the environment")
+    parser.add_argument("--dry-run", action="store_true", help="check the files and list what would change, without uploading")
     args = parser.parse_args(argv)
     try:
-        files = files_to_publish(args.source)
-        if args.dry_run:
-            for path in files:
-                print(f"would upload {path.relative_to(args.source).as_posix()}")
-            return 0
-        account, token = load_credentials(args.credentials)
-        for path in files:
-            key = path.relative_to(args.source).as_posix()
-            data = publishable_bytes(path)
-            upload(account, token, args.bucket, key, path, data)
-            stripped = " (metadata stripped)" if path.suffix == ".jpg" else ""
-            print(f"uploaded {key} ({len(data):,} bytes){stripped} to r2://{args.bucket}/{key}")
-    except (OSError, ValueError, RuntimeError) as error:
+        count = publish(Bucket.from_environment(args.bucket, args.r2_env), args.source, dry_run=args.dry_run)
+        if not count:
+            print(f"{args.bucket} already up to date")
+        elif not args.dry_run:
+            print(f"{count} file(s) uploaded to {args.bucket}")
+    except (OSError, ValueError, R2Error) as error:
         parser.error(str(error))
     return 0
 

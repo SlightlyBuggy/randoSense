@@ -12,7 +12,7 @@ from pipeline.heatmap import PUBLIC_SEGMENT_FIELDS, render_page  # noqa: E402
 from pipeline.roughness_model import ConditionFit  # noqa: E402
 from pipeline.publish import (  # noqa: E402
     files_to_publish,
-    load_credentials,
+    publish,
     publishable_bytes,
     strip_jpeg_metadata,
 )
@@ -99,17 +99,21 @@ class PublishTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "not a JPEG"):
                 files_to_publish(source)
 
-    def test_credentials_from_file(self) -> None:
-        with tempfile.TemporaryDirectory() as temp_dir:
-            path = Path(temp_dir) / "cloudflare.env"
-            path.write_text("CLOUDFLARE_API_TOKEN=tok\nCLOUDFLARE_ACCOUNT_ID='acct'\n", encoding="utf-8")
-            saved = {k: os.environ.pop(k, None) for k in ("CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID")}
-            try:
-                self.assertEqual(load_credentials(path), ("acct", "tok"))
-            finally:
-                for k, v in saved.items():
-                    if v is not None:
-                        os.environ[k] = v
+    def test_uploads_only_what_changed(self) -> None:
+        from pipeline.tests.test_update import MemoryBucket
+
+        with tempfile.TemporaryDirectory() as temp:
+            source = Path(temp)
+            public_segment = {k: SEGMENT.get(k) for k in PUBLIC_SEGMENT_FIELDS}
+            self.write(source, render_page([public_segment], FIT, ["ride"], public=True))
+            bucket = MemoryBucket()
+            bucket.bucket = "randosense-web"
+            self.assertEqual(publish(bucket, source, log=lambda _: None, dry_run=True), 1)
+            self.assertEqual(bucket.puts, [])
+            self.assertEqual(publish(bucket, source, log=lambda _: None), 1)
+            self.assertEqual(publish(bucket, source, log=lambda _: None), 0)
+            self.assertEqual(bucket.puts, ["index.html"])
+
 
 
 if __name__ == "__main__":

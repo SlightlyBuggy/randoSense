@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+"""Build gold from silver: the private roughness map and the public page, and publish the latter.
+
+    python -m pipeline.gold                         # on a computer: under pipeline/output/
+    python -m pipeline.gold --derived --publish     # the cluster: keep gold in randosense-derived, publish
+
+1. Each ride's current run: the run directory whose FIT file is the ride's newest in bronze (a
+   ride Garmin re-served keeps its old run directory, which must not count twice). With
+   ``--derived``, silver is pulled from the bucket first.
+2. A fingerprint of everything the maps are built from: each current run's segment passes, setup
+   and clipped-impact records, the network version, the model and page code, and the privacy
+   rules. If gold was already built from exactly these, nothing is rebuilt (``--force`` to
+   rebuild anyway), so the 155 MB network is only downloaded when something changed.
+3. ``pipeline.heatmap``: the private map (``<output>/gold/heatmap.html``) and the public page
+   (``<output>/public/index.html``, privacy rules required, as always).
+4. With ``--derived``: push both under ``gold/``, then ``gold/manifest.json`` with the fingerprint.
+5. With ``--publish``: ``pipeline.publish`` the public page (only if its content changed). The
+   manifest is pushed after publishing, so a failed publish is retried on the next run.
+
+Only one side should publish at a time: pause the cluster's job (``make -C pipeline pause-map``)
+before publishing by hand.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import sys
+from collections.abc import Callable, Iterable, Sequence
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from pipeline import bronze, derived, heatmap, publish, roughness_model
+from pipeline.ingest import find_network
+from pipeline.r2 import Bucket, R2Error
+
+GOLD = "gold/"
+PRIVATE_MAP = "heatmap.html"
+MANIFEST = "manifest.json"
+# The files each run contributes to the maps (ride_setup.json may be missing without a database).
+RUN_INPUTS = ("segment_passes.csv", "ride_setup.json", "matched_records.csv")
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def current_runs(output_root: Path, newest: dict[str, str]) -> list[Path]:
+    """Run directories built from each ride's newest bronze file (``newest``: activity → sha256)."""
+    runs = []
+    for run in derived.run_directories(output_root):
+        manifest = json.loads((run / "manifest.json").read_text(encoding="utf-8"))
+        if newest.get(manifest.get("activity_id")) == manifest.get("source_fit_sha256"):
+            runs.append(run)
+    return runs
+
+
+def fingerprint(runs: Sequence[Path], network_version: str, privacy_path: Path) -> dict[str, Any]:
+    code = [heatmap.__file__, roughness_model.__file__]
+    inputs = {
+        "runs": {
+            run.name: {name: sha256_bytes((run / name).read_bytes())
+                       for name in RUN_INPUTS if (run / name).exists()}
+            for run in runs
+        },
+        "network_version": network_version,
+        "code": sha256_bytes(b"".join(Path(path).read_bytes() for path in code)),
+        "privacy": sha256_bytes(privacy_path.expanduser().read_bytes()),
+    }
+    return {"fingerprint": sha256_bytes(json.dumps(inputs, sort_keys=True).encode()), "inputs": inputs}
+
+
+def build(
+    output_root: Path,
+    bronze_bucket: Any,
+    derived_bucket: Any | None,
+    privacy_path: Path,
+    web_bucket: Any | None = None,
+    force: bool = False,
+    log: Callable[[str], None] = print,
+) -> dict[str, Any]:
+    newest = {aid: bronze.parse_fit_key(item["key"])[1] for aid, item in bronze.newest_files(bronze_bucket).items()}
+    if derived_bucket is not None:
+        log(f"silver: {derived.pull_silver(derived_bucket, output_root)} files pulled")
+        versions = derived.network_versions(derived_bucket)
+        if len(versions) != 1:
+            raise ValueError(f"expected one network in the derived bucket, found {versions or 'none'}")
+        version = versions[0]
+    else:
+        version = find_network(output_root / "network").parent.name
+    runs = current_runs(output_root, newest)
+    built = fingerprint(runs, version, privacy_path)
+    gold_dir = output_root / "gold"
+    if derived_bucket is not None:
+        previous = derived_bucket.get(GOLD + MANIFEST)
+    else:
+        previous = (gold_dir / MANIFEST).read_bytes() if (gold_dir / MANIFEST).exists() else None
+    if not force and previous is not None and json.loads(previous).get("fingerprint") == built["fingerprint"]:
+        log(f"gold is current ({len(runs)} rides)")
+        return {"built": False, "rides": len(runs)}
+
+    network_path = (derived.pull_network(derived_bucket, output_root, version) if derived_bucket is not None
+                    else find_network(output_root / "network"))
+    private = heatmap.build_map(network_path, runs, gold_dir / PRIVATE_MAP)
+    public_page = output_root / "public" / "index.html"
+    public = heatmap.build_map(network_path, runs, public_page, privacy=heatmap.load_privacy_rules(privacy_path))
+    log(f"gold: {private['segment_count']} segments from {len(runs)} rides; public page "
+        f"{public['segment_count']} segments ({public['withheld_segment_count']} withheld for privacy)")
+    manifest = {**built, "built_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "private": {k: private[k] for k in ("segment_count", "pass_count", "held_activity_ids",
+                                                    "setup_count", "speed_exponent", "temperature_coef")},
+                "public_segment_count": public["segment_count"]}
+    if derived_bucket is not None:
+        derived.push_files(derived_bucket, [(gold_dir / PRIVATE_MAP, GOLD + PRIVATE_MAP),
+                                            (public_page, GOLD + "public/index.html")], log)
+    if web_bucket is not None:
+        published = publish.publish(web_bucket, public_page.parent, log)
+        log(f"published {published} file(s)" if published else "public page already published")
+    gold_dir.mkdir(parents=True, exist_ok=True)
+    (gold_dir / MANIFEST).write_text(json.dumps(manifest, indent=1), encoding="utf-8")
+    if derived_bucket is not None:
+        derived_bucket.put(GOLD + MANIFEST, (gold_dir / MANIFEST).read_bytes(), "application/json")
+    return {"built": True, "rides": len(runs), **manifest["private"]}
+
+
+def main(argv: Iterable[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--output-dir", type=Path, default=Path("pipeline/output"))
+    parser.add_argument("--derived", action="store_true",
+                        help=f"use silver from {derived.DEFAULT_BUCKET} and keep gold there")
+    parser.add_argument("--publish", action="store_true", help=f"publish the public page to {publish.DEFAULT_BUCKET}")
+    parser.add_argument("--privacy", type=Path,
+                        default=Path(os.environ.get("RANDOSENSE_PRIVACY", heatmap.DEFAULT_PRIVACY_PATH)))
+    parser.add_argument("--force", action="store_true", help="rebuild even if the inputs are unchanged")
+    args = parser.parse_args(argv)
+    try:
+        result = build(
+            args.output_dir,
+            Bucket.from_environment(bronze.DEFAULT_BUCKET, bronze.DEFAULT_R2_ENV),
+            Bucket.from_environment(derived.DEFAULT_BUCKET, derived.DEFAULT_R2_ENV) if args.derived else None,
+            args.privacy,
+            Bucket.from_environment(publish.DEFAULT_BUCKET, publish.DEFAULT_R2_ENV) if args.publish else None,
+            force=args.force,
+        )
+    except (OSError, ValueError, R2Error) as error:
+        parser.error(str(error).strip())
+    if result["built"] and result.get("held_activity_ids"):
+        print(f"held (off the map): {', '.join(result['held_activity_ids'])}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

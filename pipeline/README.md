@@ -122,7 +122,17 @@ writes `pipeline/output/public/index.html`, the only page meant for the web. Eve
 
 `areas` are latitude/longitude rectangles; `zones` are circles. Prefer an area covering the whole neighbourhood, bounded by main roads: as rides accumulate, the gaps left by a circle outline it, and its centre gives the house away. The build refuses to run if the file is missing, malformed, or has neither.
 
-`python -m pipeline.publish` uploads `pipeline/output/public/` to the R2 bucket the site is served from (credentials from `~/.config/randosense/cloudflare.env`; `--dry-run` to check). It refuses any page not built with `--public`. Photos for the project page (JPEG) go in the same directory and are published the same way, never uploaded to the bucket by hand: phone photos record where they were taken, so publish strips all metadata (EXIF with GPS, XMP, appended previews) and refuses a photo if any remains. The map page also takes `?embed`, which hides the sidebar and zoom buttons for the preview on the portfolio's RandoSense page. Hosting is described in `deploy/README.md`.
+`python -m pipeline.publish` uploads `pipeline/output/public/` to the R2 bucket the site is served from, skipping files whose content is already there (an R2 token limited to `randosense-web`, from `~/.config/randosense/r2-web.env`; `--dry-run` to check). The cluster's map job publishes automatically (below); pause it first (`make -C pipeline pause-map`, then `resume-map`) when publishing by hand. It refuses any page not built with `--public`. Photos for the project page (JPEG) go in the same directory and are published the same way, never uploaded to the bucket by hand: phone photos record where they were taken, so publish strips all metadata (EXIF with GPS, XMP, appended previews) and refuses a photo if any remains. The map page also takes `?embed`, which hides the sidebar and zoom buttons for the preview on the portfolio's RandoSense page. Hosting is described in `deploy/README.md`.
+
+## Gold: maps built from silver
+
+`pipeline/gold.py` builds the private map and the public page from each ride's current run (the run built from the ride's newest bronze file), and with `--publish` publishes the public page. It fingerprints its inputs (segment passes, setups, clipped-impact records, network version, the model and page code, the privacy rules) and rebuilds only when one changed. The cluster runs `gold --derived --publish` half-hourly, ten minutes after `update`: gold is kept in `randosense-derived` under `gold/` (`heatmap.html`, `public/index.html`, `manifest.json`), and the manifest is written after publishing, so a failed publish is retried.
+
+```sh
+python -m pipeline.gold                        # local: pipeline/output/gold/heatmap.html and public/index.html
+python -m pipeline.derived pull-gold           # the cluster's private map, into pipeline/output/gold/
+make -C pipeline run-job JOB=gold              # rebuild and publish in the cluster now
+```
 
 ## Database
 

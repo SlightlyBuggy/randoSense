@@ -26,7 +26,7 @@ def fake_process_activity(fit_path: Path, packet_csv: Path | None, output_root: 
     """Stand-in for FIT parsing: four eastbound records on test stroke 10."""
     if fit_path.read_bytes() == b"corrupt":
         raise ValueError("not a FIT file")
-    _, _, content_hash = source_hashes(fit_path, packet_csv)
+    fit_sha256, _, content_hash = source_hashes(fit_path, packet_csv)
     run = output_root / f"{activity_id}-{content_hash}"
     run.mkdir(parents=True, exist_ok=True)
     (run / "manifest.json").write_text(
@@ -35,6 +35,7 @@ def fake_process_activity(fit_path: Path, packet_csv: Path | None, output_root: 
                 "schema_version": MANIFEST_SCHEMA_VERSION,
                 "activity_id": activity_id,
                 "content_sha256": content_hash,
+                "source_fit_sha256": fit_sha256,
             }
         ),
         encoding="utf-8",

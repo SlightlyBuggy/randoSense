@@ -5,13 +5,13 @@
 Serves the public roughness map at `hunterandmarykate.org/randosense/` from the home k3s cluster, next to the portfolio at `/hunter`. The release is defined in the homelab repo's `helmfile.yaml` (`make sync-randosense` there).
 
 ```
-pipeline.heatmap --public ─► pipeline.publish ─► R2 bucket randosense-web (private)
+pipeline.gold --publish ─► pipeline.publish ─► R2 bucket randosense-web (private)
                                                         │ rclone, read-only token, every 5 min
 Cloudflare ─► home router ─► Traefik /randosense ─► nginx ◄─ shared volume
 ```
 
 - The bucket is private. Each pod pulls it with an init container before nginx starts, then re-pulls every 5 minutes in a sidecar; if R2 is unreachable, the pod keeps serving its last copy.
-- Only the `--public` page goes in the bucket: `pipeline.publish` refuses any page whose data is not marked public. The privacy rules and Cloudflare credentials live in `~/.config/randosense/`, outside the repo.
+- Only the `--public` page goes in the bucket: `pipeline.publish` refuses any page whose data is not marked public. The privacy rules and Cloudflare credentials live in `~/.config/randosense/`, outside the repo, and in cluster Secrets.
 
 ### One-time setup
 
@@ -38,9 +38,13 @@ Cloudflare ─► home router ─► Traefik /randosense ─► nginx ◄─ sha
 
 ### Publishing a new map
 
+The cluster's map job (`pipeline.gold --derived --publish`, below) publishes whenever its inputs change. To publish by hand, pause it first so the two do not overwrite each other:
+
 ```sh
-python -m pipeline.heatmap pipeline/output/<run dirs>... --public
-python -m pipeline.publish            # uploads pipeline/output/public/ to randosense-web
+make -C pipeline pause-map
+python -m pipeline.gold                # or pipeline.heatmap ... --public
+python -m pipeline.publish            # uploads pipeline/output/public/ to randosense-web (r2-web.env)
+make -C pipeline resume-map           # the job republishes its own build once its inputs next change
 ```
 
 The site updates within 5 minutes.
@@ -121,6 +125,7 @@ Jobs running the pipeline image (`pipeline/Dockerfile`, `myersc6535/randosense-p
 
 - `garmin-sync` (CronJob, :00 and :30): Garmin Connect into the private bronze bucket (`pipeline/README.md`, "Bronze").
 - `update` (CronJob, :15 and :45): `pipeline.update --derived`, bronze → silver in `randosense-derived` (`pipeline/README.md`, "Silver"). It reads bronze with the read-only token, writes silver with the derived bucket's token, resolves setups as the read-only database role `randosense_pipeline`, and works in an emptyDir, so every run starts from the bucket.
+- `gold` (CronJob, :25 and :55): `pipeline.gold --derived --publish`, silver → the private map and public page (gold in `randosense-derived`), published to `randosense-web`. It reads the privacy rules from the Secret `randosense-privacy` (key `privacy.json`) and publishes with a token limited to `randosense-web`. `make -C pipeline pause-map` / `resume-map` suspend it while publishing by hand.
 - `valhalla` (Deployment and Service): map matching for `update`. An init container pulls the tiles from `randosense-derived` with the read-only token; the server (`valhalla_service`, the image pinned to the one in `compose.yaml`) runs non-root on a read-only mount. It is started directly: the image's own startup script would try to rebuild the tiles.
 
 The garmin-sync job's details: It has its own service account, whose Role allows `get` and `patch` on the `randosense-garmin` Secret and nothing else, so it can save the rotated Garmin session and cannot read any other Secret. Runs never overlap (`concurrencyPolicy: Forbid`): two would race to rotate the same refresh token.
@@ -154,3 +159,7 @@ The garmin-sync job's details: It has its own service account, whose Role allows
    - Two R2 tokens: a reader (Object Read only on `randosense-bronze` and `randosense-derived`) in `~/.config/randosense/r2-reader.env`, and a writer (Object Read & Write on `randosense-derived` only) in `~/.config/randosense/r2-derived.env`. Create `randosense-reader-r2` and `randosense-derived-r2` from them the same way as `randosense-bronze-r2` above.
    - Database role: create `randosense-pipeline-db` like the garage's (username `randosense_pipeline`, generated password, label `cnpg.io/reload=true`), sync `randosense-db`, then migrate (0004 grants it read access).
    - Check: `make -C pipeline run-job JOB=update` and read its log.
+7. For `gold`:
+   - The privacy rules: `kubectl create secret generic randosense-privacy -n default --from-file=privacy.json="$HOME/.config/randosense/privacy.json"` (replace the Secret whenever the file changes; never print it).
+   - An R2 token with Object Read & Write on `randosense-web` only, in `~/.config/randosense/r2-web.env` (also used by `pipeline.publish` locally); create `randosense-web-r2` from it like the others.
+   - Check: `make -C pipeline run-job JOB=gold` and read its log.
