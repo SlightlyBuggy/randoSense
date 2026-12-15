@@ -623,6 +623,8 @@ PAGE = """<!DOCTYPE html>
   #impact-toggle { display: flex; align-items: center; gap: 6px; font-size: 13px; cursor: pointer; }
   .impact-dot { width: 10px; height: 10px; border-radius: 50%; background: #fff;
                 border: 2px solid #1f1f1f; box-sizing: border-box; }
+  /* ?embed: just the map, for a preview inside another page. */
+  body.embed aside { display: none; }
 </style>
 </head>
 <body>
@@ -639,7 +641,9 @@ PAGE = """<!DOCTYPE html>
 <div id="map"></div>
 <script>
 const DATA = __DATA__;
-const map = L.map("map", { preferCanvas: true });
+const EMBED = new URLSearchParams(location.search).has("embed");
+if (EMBED) document.body.classList.add("embed");
+const map = L.map("map", { preferCanvas: true, zoomControl: !EMBED });
 L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}", {
   maxNativeZoom: 16, maxZoom: 19,
   attribution: "Basemap &copy; Esri, HERE, Garmin, &copy; OpenStreetMap contributors · Segments from OpenStreetMap"

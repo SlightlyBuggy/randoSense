@@ -83,7 +83,7 @@ writes `pipeline/output/public/index.html`, the only page meant for the web. Eve
 
 `areas` are latitude/longitude rectangles; `zones` are circles. Prefer an area covering the whole neighbourhood, bounded by main roads: as rides accumulate, the gaps left by a circle outline it, and its centre gives the house away. The build refuses to run if the file is missing, malformed, or has neither.
 
-`python -m pipeline.publish` uploads `pipeline/output/public/` to the R2 bucket the site is served from (credentials from `~/.config/randosense/cloudflare.env`; `--dry-run` to check). It refuses any page not built with `--public`. Hosting is described in `deploy/README.md`.
+`python -m pipeline.publish` uploads `pipeline/output/public/` to the R2 bucket the site is served from (credentials from `~/.config/randosense/cloudflare.env`; `--dry-run` to check). It refuses any page not built with `--public`. Photos for the project page (JPEG) go in the same directory and are published the same way, never uploaded to the bucket by hand: phone photos record where they were taken, so publish strips all metadata (EXIF with GPS, XMP, appended previews) and refuses a photo if any remains. The map page also takes `?embed`, which hides the sidebar and zoom buttons for the preview on the portfolio's RandoSense page. Hosting is described in `deploy/README.md`.
 
 ## Database
 

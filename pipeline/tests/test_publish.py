@@ -9,7 +9,34 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from pipeline.heatmap import PUBLIC_SEGMENT_FIELDS, SpeedFit, render_page  # noqa: E402
-from pipeline.publish import files_to_publish, load_credentials  # noqa: E402
+from pipeline.publish import (  # noqa: E402
+    files_to_publish,
+    load_credentials,
+    publishable_bytes,
+    strip_jpeg_metadata,
+)
+
+
+def segment(marker: int, payload: bytes) -> bytes:
+    return bytes([0xFF, marker]) + (len(payload) + 2).to_bytes(2, "big") + payload
+
+
+def phone_jpeg() -> bytes:
+    """A JPEG shaped like an iPhone photo: EXIF with GPS, XMP, ICC profile, a comment, the image,
+    and an appended preview image with its own EXIF."""
+    image = segment(0xDB, b"\x00" * 65) + segment(0xC0, b"\x08\x00\x01\x00\x01\x01\x01\x11\x00")
+    scan = segment(0xDA, b"\x01\x01\x00\x00\x3f\x00") + b"\x12\x34GPS-like bytes in image data\x56"
+    preview = b"\xff\xd8" + segment(0xE1, b"Exif\x00\x00GPS 12.3N 45.6W") + b"\xff\xd9"
+    return (
+        b"\xff\xd8"
+        + segment(0xE0, b"JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00")
+        + segment(0xE1, b"Exif\x00\x00MM\x00*GPS 12.3N 45.6W")
+        + segment(0xE1, b"http://ns.adobe.com/xap/1.0/\x00<x:xmpmeta/>")
+        + segment(0xE2, b"ICC_PROFILE\x00\x01\x01profile")
+        + segment(0xE2, b"MPF\x00\x00\x00")
+        + segment(0xFE, b"shot at home")
+        + image + scan + b"\xff\xd9" + preview
+    )
 
 SEGMENT = {
     "id": "10:0:f", "name": "Trail", "value_mg": 700, "class": 1, "partial": False, "pieces": [[[0, 0], [0, 0.001]]],
@@ -47,6 +74,28 @@ class PublishTests(unittest.TestCase):
             self.write(source, render_page([], FIT, [], public=True))
             self.write(source, "x", name="ride.fit")
             with self.assertRaisesRegex(ValueError, "unexpected file type"):
+                files_to_publish(source)
+
+    def test_strips_photo_metadata(self) -> None:
+        clean = strip_jpeg_metadata(phone_jpeg())
+        headers = clean[: clean.find(b"\xff\xda")]
+        for marker in (b"Exif", b"xap", b"GPS", b"MPF", b"shot at home"):
+            self.assertNotIn(marker, headers)
+        self.assertIn(b"ICC_PROFILE", clean)  # colours stay right
+        self.assertIn(b"JFIF", clean)
+        self.assertTrue(clean.endswith(b"\xff\xd9"))
+        self.assertNotIn(b"12.3N", clean)  # the appended preview is gone too
+        self.assertIn(b"GPS-like bytes in image data", clean)  # image data untouched
+
+    def test_publishes_photos_only_stripped(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source = Path(temp_dir)
+            self.write(source, render_page([], FIT, [], public=True))
+            (source / "sensor.jpg").write_bytes(phone_jpeg())
+            self.assertEqual([p.name for p in files_to_publish(source)], ["index.html", "sensor.jpg"])
+            self.assertNotIn(b"12.3N", publishable_bytes(source / "sensor.jpg"))
+            (source / "sensor.jpg").write_bytes(b"not a jpeg")
+            with self.assertRaisesRegex(ValueError, "not a JPEG"):
                 files_to_publish(source)
 
     def test_credentials_from_file(self) -> None:

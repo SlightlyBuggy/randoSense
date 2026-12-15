@@ -7,6 +7,11 @@ hunterandmarykate.org/randosense/ (see ``deploy/helm/randosense-map``). Only a p
 marked public, so the private map (timestamps, speeds, the home area) cannot be uploaded by
 mistake.
 
+Photos for the project page (JPEG) go in the same directory and are published through here too,
+never uploaded to the bucket by hand: phone photos carry the GPS position they were taken at, so
+every JPEG is stripped of its metadata (EXIF, XMP, comments, appended preview images) on the way
+up, and refused if anything resembling metadata survives.
+
 Credentials come from the environment (``CLOUDFLARE_ACCOUNT_ID``, ``CLOUDFLARE_API_TOKEN``),
 or from ``~/.config/randosense/cloudflare.env`` when they are not set. They are never printed.
 """
@@ -27,7 +32,54 @@ DEFAULT_BUCKET = "randosense-web"
 DEFAULT_SOURCE = Path("pipeline/output/public")
 DEFAULT_CREDENTIALS = Path("~/.config/randosense/cloudflare.env")
 API = "https://api.cloudflare.com/client/v4/accounts/{account}/r2/buckets/{bucket}/objects/{key}"
-CONTENT_TYPES = {".html": "text/html; charset=utf-8", ".json": "application/json"}
+CONTENT_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".json": "application/json",
+    ".jpg": "image/jpeg",
+}
+# Byte strings that mark photo metadata; none may remain in a published JPEG.
+METADATA_MARKERS = (b"Exif\x00", b"http://ns.adobe.com/xap/", b"GPS", b"MPF\x00")
+
+
+def strip_jpeg_metadata(data: bytes) -> bytes:
+    """The JPEG with every APPn segment except its ICC colour profile, every comment, and
+    anything after the image (iPhones append preview images, each with its own metadata) removed."""
+    if data[:2] != b"\xff\xd8":
+        raise ValueError("not a JPEG")
+    out = bytearray(data[:2])
+    i = 2
+    while i + 4 <= len(data):
+        if data[i] != 0xFF:
+            raise ValueError("malformed JPEG")
+        marker = data[i + 1]
+        if marker == 0xDA:  # start of scan: entropy-coded data through the end of the image
+            end = data.find(b"\xff\xd9", i)
+            if end < 0:
+                raise ValueError("truncated JPEG")
+            out += data[i : end + 2]
+            break
+        length = int.from_bytes(data[i + 2 : i + 4], "big")
+        segment = data[i : i + 2 + length]
+        icc = marker == 0xE2 and segment[4:16] == b"ICC_PROFILE\x00"
+        if not (0xE1 <= marker <= 0xEF or marker == 0xFE) or icc:
+            out += segment
+        i += 2 + length
+    else:
+        raise ValueError("JPEG has no image data")
+    return bytes(out)
+
+
+def publishable_bytes(path: Path) -> bytes:
+    data = path.read_bytes()
+    if path.suffix != ".jpg":
+        return data
+    clean = strip_jpeg_metadata(data)
+    # The image data itself can contain any bytes; check only the headers before it.
+    headers = clean[: clean.find(b"\xff\xda")]
+    found = [m for m in METADATA_MARKERS if m in headers]
+    if found:
+        raise ValueError(f"{path}: metadata left after stripping ({found}); not publishing it")
+    return clean
 
 
 def load_credentials(path: Path) -> tuple[str, str]:
@@ -66,14 +118,16 @@ def files_to_publish(source: Path) -> list[Path]:
             raise ValueError(f"{path}: unexpected file type; only {sorted(CONTENT_TYPES)} are published")
         if path.suffix == ".html":
             check_public_page(path)
+        if path.suffix == ".jpg":
+            publishable_bytes(path)
     return files
 
 
-def upload(account: str, token: str, bucket: str, key: str, path: Path) -> None:
+def upload(account: str, token: str, bucket: str, key: str, path: Path, data: bytes) -> None:
     url = API.format(account=account, bucket=bucket, key=urllib.parse.quote(key))
     request = urllib.request.Request(
         url,
-        data=path.read_bytes(),
+        data=data,
         headers={"Authorization": f"Bearer {token}", "Content-Type": CONTENT_TYPES[path.suffix]},
         method="PUT",
     )
@@ -102,8 +156,10 @@ def main(argv: Iterable[str] | None = None) -> int:
         account, token = load_credentials(args.credentials)
         for path in files:
             key = path.relative_to(args.source).as_posix()
-            upload(account, token, args.bucket, key, path)
-            print(f"uploaded {key} ({path.stat().st_size:,} bytes) to r2://{args.bucket}/{key}")
+            data = publishable_bytes(path)
+            upload(account, token, args.bucket, key, path, data)
+            stripped = " (metadata stripped)" if path.suffix == ".jpg" else ""
+            print(f"uploaded {key} ({len(data):,} bytes){stripped} to r2://{args.bucket}/{key}")
     except (OSError, ValueError, RuntimeError) as error:
         parser.error(str(error))
     return 0
