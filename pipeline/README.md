@@ -73,6 +73,20 @@ python -m pipeline.garmin_sync sync                  # R2 credentials from ~/.co
 python -m pipeline.garmin_sync sync --recheck        # download everything again and compare
 ```
 
+## Silver: the derived bucket and `update`
+
+`pipeline/update.py` brings silver up to date with bronze in one command: pull new ride files from bronze, ingest every ride (each step reruns only if its recorded inputs changed; setup is resolved again every time), and with `--derived` keep silver in the private R2 bucket `randosense-derived`. The cluster runs `update --derived` half-hourly (`deploy/README.md`); locally, plain `update` reads bronze and writes only under `pipeline/output/`.
+
+```sh
+python -m pipeline.update                    # local: bronze pull + ingest, local network and Valhalla
+python -m pipeline.update --derived          # also pull silver first and push what changed (as the cluster does)
+python -m pipeline.derived pull-silver       # copy the cluster's silver into pipeline/output/
+```
+
+`randosense-derived` holds everything rebuilt from bronze: `silver/<run>/` (run directories, as under `pipeline/output/`), `network/<version>/` (the segmentation and the OSM extract it was built from), and `valhalla/<tileset>/` (Valhalla's tiles and config). Silver depends on the exact tileset and network, so both are built once on a computer and pushed (`python -m pipeline.derived push-network ... --extract ...`, `push-valhalla <dir>`); the cluster's Valhalla serves those very tiles with the same pinned image as `compose.yaml`, never rebuilding them. Valhalla identifies a tileset by its tile file's modification time, which `pull-valhalla` restores. Pushes and pulls move only files whose MD5 differs. In the cluster, the 155 MB network is only downloaded when a ride needs new segment passes.
+
+Silver is byte-identical locally and in the cluster (checked file by file, Dec 15). Log-scale values in `segment_passes.csv` are rounded to 9 decimals so the last-bit differences between macOS's and Linux's math libraries never reach the files.
+
 ## Ingest (all steps)
 
 `pipeline/ingest.py` runs silver → map matching → segment passes → ride setup for one or more FIT files, skipping steps whose recorded inputs still match (content hash, Valhalla tileset, network version, matched-records hash). The ride-setup step runs when a database is configured (`$RANDOSENSE_DATABASE_URL`, see Database) and is skipped otherwise. With Valhalla running and one network built:

@@ -1,6 +1,6 @@
 image:
   repository: myersc6535/randosense-pipeline
-  tag: "0.1.1"
+  tag: "0.2.1"
 
 garminSync:
   enabled: true
@@ -18,3 +18,37 @@ garminSync:
 # Secret (created out of band) with keys endpoint, access_key_id, secret_access_key: an R2 token
 # with object read and write on the bronze bucket only.
 bronzeSecretName: randosense-bronze-r2
+
+# R2 Secrets (created out of band; keys endpoint, access_key_id, secret_access_key):
+# readerSecretName: an R2 token with object read only, on randosense-bronze and randosense-derived.
+# derivedSecretName: an R2 token with object read and write on randosense-derived only.
+readerSecretName: randosense-reader-r2
+derivedSecretName: randosense-derived-r2
+
+# Map matching. Serves the exact tiles local runs use, pulled from randosense-derived at startup
+# (never rebuilt here: a rebuild changes the tileset and every ride would be matched again). The
+# image is pinned to the one docker compose runs locally.
+valhalla:
+  enabled: true
+  image: ghcr.io/valhalla/valhalla-scripted@sha256:dc1af2bbb61dbc9b8fda66a10cd32eaa85cbf473d19506ff73c542053c479fbc
+  # Empty: the newest tileset in the bucket.
+  tileset: ""
+  serverThreads: 2
+  resources:
+    limits: {cpu: "1", memory: 1536Mi}
+    requests: {cpu: 50m, memory: 512Mi}
+
+# Bronze → silver: pull new rides, ingest, push silver to randosense-derived (pipeline.update).
+update:
+  enabled: true
+  # A quarter hour after each Garmin sync.
+  schedule: "15,45 * * * *"
+  database:
+    host: randosense-db-rw
+    name: randosense
+    # basic-auth Secret (username, password) for the randosense_pipeline role; the randosense-db
+    # chart's managed role reads the same Secret.
+    secretName: randosense-pipeline-db
+  resources:
+    limits: {cpu: "1", memory: 1Gi}
+    requests: {cpu: 50m, memory: 256Mi}

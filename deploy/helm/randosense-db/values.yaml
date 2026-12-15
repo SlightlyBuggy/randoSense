@@ -6,11 +6,15 @@ cluster:
   database: randosense
   owner: randosense
 
-# Managed login roles. randosense_garage is the garage page's: it can read setup and call the
-# setup.* change functions, nothing else (migration 0002). Secret keys: username, password.
+# Managed login roles. Secret keys: username, password.
+# randosense_garage is the garage page's: it can read setup and call the setup.* change
+# functions, nothing else (migration 0002). randosense_pipeline is the pipeline jobs': it can
+# read setup and resolve it, nothing else (migration 0004).
 roles:
   - name: randosense_garage
     secretName: randosense-garage-db
+  - name: randosense_pipeline
+    secretName: randosense-pipeline-db
 
 # LAN access for the pipeline while it runs on a laptop (MetalLB pool, not autoassigned).
 service:

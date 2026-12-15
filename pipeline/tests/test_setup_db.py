@@ -30,6 +30,8 @@ except ImportError:  # pragma: no cover - psycopg is in requirements.txt
 ADMIN_URL = os.environ.get("RANDOSENSE_TEST_DATABASE_URL")
 GARAGE_ROLE = "randosense_garage"
 GARAGE_PASSWORD = "garage-test"
+PIPELINE_ROLE = "randosense_pipeline"
+PIPELINE_PASSWORD = "pipeline-test"
 
 
 def ts(text: str) -> datetime:
@@ -47,8 +49,9 @@ class DatabaseTestCase(unittest.TestCase):
         with psycopg.connect(ADMIN_URL, autocommit=True) as admin:
             admin.execute(f'CREATE DATABASE "{self.db_name}"')
             # Roles are server-wide; in the cluster this one is a CNPG managed role.
-            if admin.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (GARAGE_ROLE,)).fetchone() is None:
-                admin.execute(f"CREATE ROLE {GARAGE_ROLE} LOGIN PASSWORD '{GARAGE_PASSWORD}'")
+            for role, password in ((GARAGE_ROLE, GARAGE_PASSWORD), (PIPELINE_ROLE, PIPELINE_PASSWORD)):
+                if admin.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (role,)).fetchone() is None:
+                    admin.execute(f"CREATE ROLE {role} LOGIN PASSWORD '{password}'")
         params = conninfo_to_dict(ADMIN_URL)
         params["dbname"] = self.db_name
         self.url = make_conninfo(**params)
@@ -56,8 +59,11 @@ class DatabaseTestCase(unittest.TestCase):
         self.applied = migrate(self.conn)
 
     def garage_url(self) -> str:
+        return self.role_url(GARAGE_ROLE, GARAGE_PASSWORD)
+
+    def role_url(self, role: str, password: str) -> str:
         params = conninfo_to_dict(self.url)
-        params.update(user=GARAGE_ROLE, password=GARAGE_PASSWORD)
+        params.update(user=role, password=password)
         return make_conninfo(**params)
 
     def tearDown(self) -> None:
@@ -76,7 +82,7 @@ class MigrationTests(DatabaseTestCase):
     def test_applies_once_and_then_is_up_to_date(self) -> None:
         from pipeline.db.migrate import migrate
 
-        self.assertEqual(self.applied, ["0001_setup", "0002_garage_role", "0003_sensor_placement"])
+        self.assertEqual(self.applied, ["0001_setup", "0002_garage_role", "0003_sensor_placement", "0004_pipeline_role"])
         self.assertEqual(migrate(self.conn), [])
 
     def test_refuses_an_edited_migration(self) -> None:
@@ -372,6 +378,33 @@ class GarageRoleTests(DatabaseTestCase):
     def test_cannot_create_objects_in_setup(self) -> None:
         with self.assertRaises(errors.InsufficientPrivilege):
             self.garage.execute("CREATE TABLE setup.mine (x int)")
+
+
+
+class PipelineRoleTests(DatabaseTestCase):
+    """The pipeline jobs' role resolves setups and can change nothing."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        build_dumont(self)
+        self.pipeline = psycopg.connect(self.role_url(PIPELINE_ROLE, PIPELINE_PASSWORD), autocommit=True)
+        self.addCleanup(self.pipeline.close)
+
+    def test_resolves_setups(self) -> None:
+        at = (ts("2026-12-12T00:00:00"),)
+        setup = self.pipeline.execute("SELECT setup.resolve_setup('dumont', %s)", at).fetchone()[0]
+        self.assertEqual(setup["sensors"][0]["mount_method"], "removable clamp")
+        self.assertEqual(self.pipeline.execute("SELECT setup.sensor_bike_at('xiao-1', %s)", at).fetchone()[0], "dumont")
+
+    def test_cannot_change_anything(self) -> None:
+        for statement in (
+            "SELECT setup.set_pressure('rear', 55)",
+            "SELECT setup.remove_sensor('xiao-1')",
+            "INSERT INTO setup.bikes (name) VALUES ('stolen')",
+            "UPDATE setup.tire_pressure SET pressure_psi = 10",
+        ):
+            with self.subTest(statement=statement), self.assertRaises(errors.InsufficientPrivilege):
+                self.pipeline.execute(statement)
 
 
 if __name__ == "__main__":

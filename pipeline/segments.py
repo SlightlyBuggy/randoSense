@@ -29,7 +29,7 @@ from pipeline.map_match import VIBRATION_COLUMNS, optional_float
 from pipeline.network import Network, NetworkStroke, sha256_file
 
 # Bump when segment_passes.csv or segment_passes.json change shape.
-SUMMARY_SCHEMA_VERSION = 5
+SUMMARY_SCHEMA_VERSION = 6
 # Points slower than this are treated as stopped and excluded from pass statistics.
 MIN_MOVING_SPEED_M_S = 1.0
 # A matched point farther than this from its OSM way means Valhalla and the network disagree
@@ -310,6 +310,16 @@ def median_log(values: Iterable[float | None]) -> float | None:
     return statistics.median(logs) if logs else None
 
 
+# Log-scale values are written to this many decimals: far finer than any measurement, and coarse
+# enough that the last-bit differences between platforms' math libraries (macOS on a laptop,
+# Linux in the cluster) do not reach the file, so the same ride gives byte-identical output.
+LOG_DECIMALS = 9
+
+
+def rounded(value: float | None, decimals: int = LOG_DECIMALS) -> float | None:
+    return None if value is None else round(value, decimals)
+
+
 def pass_row(network_version: str, activity_id: str, segment_pass: SegmentPass) -> dict[str, Any]:
     points = segment_pass.points
     first = points[0]
@@ -338,17 +348,17 @@ def pass_row(network_version: str, activity_id: str, segment_pass: SegmentPass) 
         "segment_coverage": round(min(coverage, 1.0), 4),
         "covered_from_m": round(covered_from, 2),
         "covered_to_m": round(covered_to, 2),
-        "mean_log_speed": (
+        "mean_log_speed": rounded(
             statistics.fmean(math.log(point.speed_m_s) for point in moving if point.speed_m_s)
             if moving
             else None
         ),
     }
     temperatures = [point.temperature_c for point in moving if point.temperature_c is not None]
-    row["mean_temperature_c"] = statistics.fmean(temperatures) if temperatures else None
+    row["mean_temperature_c"] = rounded(statistics.fmean(temperatures) if temperatures else None)
     packets = [point for point in moving if not point.repeat]
     for column in MEASURE_COLUMNS:
-        row[f"median_log_{column}"] = median_log(point.vibration[column] for point in packets)
+        row[f"median_log_{column}"] = rounded(median_log(point.vibration[column] for point in packets))
     peaks = [point.peak_accel_g for point in packets if point.peak_accel_g is not None]
     row["packet_count"] = len(packets)
     row["max_peak_accel_g"] = max(peaks) if peaks else None

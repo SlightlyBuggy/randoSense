@@ -3,8 +3,11 @@
 Bucket-scoped R2 tokens work only through the S3 API, not Cloudflare's REST API, so jobs that
 should touch a single bucket use this. Requests are signed with AWS Signature Version 4.
 
-Credentials come from the environment (``CLOUDFLARE_R2_ENDPOINT``, ``CLOUDFLARE_ACCESS_KEY_ID``,
-``CLOUDFLARE_SECRET_ACCESS_KEY``) or, for whatever is not set there, from an env file such as
+Credentials are looked up per bucket, so one process can hold a read-only token for one bucket
+and a read-write token for another: first ``R2_<BUCKET>_ENDPOINT``, ``R2_<BUCKET>_ACCESS_KEY_ID``
+and ``R2_<BUCKET>_SECRET_ACCESS_KEY`` (``<BUCKET>`` is the bucket name in capitals, ``-`` as
+``_``, e.g. ``R2_RANDOSENSE_BRONZE_ACCESS_KEY_ID``), then the generic ``CLOUDFLARE_R2_ENDPOINT``,
+``CLOUDFLARE_ACCESS_KEY_ID`` and ``CLOUDFLARE_SECRET_ACCESS_KEY``, then an env file such as
 ``~/.config/randosense/r2-bronze.env``. They are never printed.
 """
 
@@ -13,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import os
+import shutil
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -111,17 +115,22 @@ class Bucket:
 
     @classmethod
     def from_environment(cls, bucket: str, env_file: Path | None = None) -> "Bucket":
-        values = {k: os.environ[k] for k in CREDENTIAL_KEYS if os.environ.get(k)}
+        specific = "R2_" + bucket.upper().replace("-", "_") + "_"
+        names = {k: specific + k.removeprefix("CLOUDFLARE_").removeprefix("R2_") for k in CREDENTIAL_KEYS}
+        values = {k: os.environ[n] for k, n in names.items() if os.environ.get(n)}
+        if len(values) < len(CREDENTIAL_KEYS):
+            values = {k: os.environ[k] for k in CREDENTIAL_KEYS if os.environ.get(k)}
         if len(values) < len(CREDENTIAL_KEYS) and env_file is not None and env_file.expanduser().exists():
             values = {**read_env_file(env_file), **values}
         missing = [k for k in CREDENTIAL_KEYS if not values.get(k)]
         if missing:
-            raise R2Error(f"missing R2 credentials: {', '.join(missing)}")
+            raise R2Error(f"missing R2 credentials for {bucket}: {', '.join(missing)}")
         return cls(values["CLOUDFLARE_R2_ENDPOINT"].rstrip("/"), bucket,
                    values["CLOUDFLARE_ACCESS_KEY_ID"], values["CLOUDFLARE_SECRET_ACCESS_KEY"])
 
     def _request(self, method: str, key: str = "", query: Mapping[str, str] | None = None,
-                 data: bytes = b"", headers: Mapping[str, str] | None = None) -> tuple[int, bytes]:
+                 data: bytes = b"", headers: Mapping[str, str] | None = None,
+                 into: Path | None = None) -> tuple[int, bytes]:
         path = f"/{_quote(self.bucket)}" + (f"/{urllib.parse.quote(key, safe='/-_.~')}" if key else "")
         url = self.endpoint + path
         if query:
@@ -133,7 +142,11 @@ class Bucket:
                                          headers=signed, method=method)
         try:
             with urllib.request.urlopen(request, timeout=self.timeout) as response:
-                return response.status, response.read()
+                if into is None:
+                    return response.status, response.read()
+                with into.open("wb") as out:  # large objects go straight to disk
+                    shutil.copyfileobj(response, out, 1 << 20)
+                return response.status, b""
         except urllib.error.HTTPError as error:
             body = error.read()
             if error.code == 404:
@@ -148,6 +161,16 @@ class Bucket:
         status, body = self._request("GET", key)
         return body if status == 200 else None
 
+    def download(self, key: str, path: Path) -> bool:
+        """Write the object to ``path`` (via a ``.part`` file); False if there is no such object."""
+        partial = path.with_name(path.name + ".part")
+        status, _ = self._request("GET", key, into=partial)
+        if status != 200:
+            partial.unlink(missing_ok=True)
+            return False
+        partial.replace(path)
+        return True
+
     def put(self, key: str, data: bytes, content_type: str = "application/octet-stream") -> None:
         self._request("PUT", key, data=data, headers={"Content-Type": content_type})
 
@@ -155,7 +178,8 @@ class Bucket:
         return [o["key"] for o in self.objects(prefix)]
 
     def objects(self, prefix: str = "") -> list[dict[str, str | int]]:
-        """Every object under the prefix: key, size, and last_modified (ISO 8601, UTC)."""
+        """Every object under the prefix: key, size, last_modified (ISO 8601, UTC) and etag (the
+        MD5 of the content, for objects uploaded in one piece, as these all are)."""
         found: list[dict[str, str | int]] = []
         token = None
         while True:
@@ -168,7 +192,8 @@ class Bucket:
             root = ET.fromstring(body)
             found += [
                 {"key": c.findtext(f"{S3_NS}Key"), "size": int(c.findtext(f"{S3_NS}Size") or 0),
-                 "last_modified": c.findtext(f"{S3_NS}LastModified") or ""}
+                 "last_modified": c.findtext(f"{S3_NS}LastModified") or "",
+                 "etag": (c.findtext(f"{S3_NS}ETag") or "").strip('"')}
                 for c in root.findall(f"{S3_NS}Contents")
             ]
             if root.findtext(f"{S3_NS}IsTruncated") != "true":

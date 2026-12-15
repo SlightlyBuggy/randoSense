@@ -159,7 +159,7 @@ def ingest(
     fit_paths: Sequence[Path],
     *,
     output_root: Path,
-    network_path: Path,
+    network_path: Path | None,
     valhalla_url: str,
     activity_id: str | None = None,
     packet_csv: Path | None = None,
@@ -167,12 +167,18 @@ def ingest(
     post_json: Callable[[str, dict[str, Any]], dict[str, Any]] = map_match.http_post_json,
     valhalla_status: dict[str, Any] | None = None,
     db: Any = None,
+    network: Any = None,
 ) -> list[IngestResult]:
+    """Ingest each FIT file. ``network`` may be given instead of ``network_path``: anything with
+    the ``Network`` interface, such as one that is only loaded once a ride needs new segment
+    passes (``pipeline.update``); the caller then closes it."""
     if (activity_id is not None or packet_csv is not None) and len(fit_paths) != 1:
         raise ValueError("--activity-id and --packets-csv apply to a single FIT file")
     if valhalla_status is None:
         valhalla_status = map_match.valhalla_status(valhalla_url)
-    network = Network(network_path)
+    owned = network is None
+    if owned:
+        network = Network(network_path)
     try:
         return [
             ingest_activity(
@@ -190,7 +196,8 @@ def ingest(
             for fit_path in fit_paths
         ]
     finally:
-        network.close()
+        if owned:
+            network.close()
 
 
 def main(argv: Iterable[str] | None = None) -> int:

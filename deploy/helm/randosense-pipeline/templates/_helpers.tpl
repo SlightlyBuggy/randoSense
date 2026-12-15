@@ -17,3 +17,14 @@ allowPrivilegeEscalation: false
 readOnlyRootFilesystem: true
 capabilities: {drop: [ALL]}
 {{- end -}}
+
+{{- define "randosense-pipeline.r2Env" -}}
+{{- /* R2 credentials for one bucket from one Secret: (list <bucket env name> <secret name>) */ -}}
+{{- $bucket := index . 0 }}{{- $secret := index . 1 }}
+- name: R2_{{ $bucket }}_ENDPOINT
+  valueFrom: {secretKeyRef: {name: {{ $secret }}, key: endpoint}}
+- name: R2_{{ $bucket }}_ACCESS_KEY_ID
+  valueFrom: {secretKeyRef: {name: {{ $secret }}, key: access_key_id}}
+- name: R2_{{ $bucket }}_SECRET_ACCESS_KEY
+  valueFrom: {secretKeyRef: {name: {{ $secret }}, key: secret_access_key}}
+{{- end -}}

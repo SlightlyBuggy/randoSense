@@ -1,7 +1,9 @@
 # Local development services for the pipeline. See pipeline/README.md.
 services:
   valhalla:
-    image: ghcr.io/valhalla/valhalla-scripted:latest
+    # Pinned: the cluster serves these same tiles with this same image (deploy/helm/randosense-pipeline),
+    # so local and cluster map matching agree. Change both together.
+    image: ghcr.io/valhalla/valhalla-scripted@sha256:dc1af2bbb61dbc9b8fda66a10cd32eaa85cbf473d19506ff73c542053c479fbc
     ports:
       - "8002:8002"
     environment:

@@ -1,0 +1,61 @@
+{{- if .Values.update.enabled }}
+{{- $name := printf "%s-update" (include "randosense-pipeline.fullname" .) }}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "randosense-pipeline.labels" . | nindent 4 }}
+spec:
+  schedule: {{ .Values.update.schedule | quote }}
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 600
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 1800
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata:
+          labels:
+            {{- include "randosense-pipeline.labels" . | nindent 12 }}
+            app.kubernetes.io/component: update
+        spec:
+          automountServiceAccountToken: false
+          restartPolicy: Never
+          volumes:
+            - name: work
+              emptyDir: {sizeLimit: 4Gi}
+          containers:
+            - name: update
+              image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+              args: [pipeline.update, --derived, --output-dir, /work/output]
+              env:
+                - name: HOME
+                  value: /work
+                - name: VALHALLA_URL
+                  value: "http://{{ include "randosense-pipeline.fullname" . }}-valhalla:8002"
+                {{- include "randosense-pipeline.r2Env" (list "RANDOSENSE_BRONZE" .Values.readerSecretName) | nindent 16 }}
+                {{- include "randosense-pipeline.r2Env" (list "RANDOSENSE_DERIVED" .Values.derivedSecretName) | nindent 16 }}
+                - name: PGHOST
+                  value: {{ .Values.update.database.host | quote }}
+                - name: PGDATABASE
+                  value: {{ .Values.update.database.name | quote }}
+                - name: PGUSER
+                  valueFrom: {secretKeyRef: {name: {{ .Values.update.database.secretName }}, key: username}}
+                - name: PGPASSWORD
+                  valueFrom: {secretKeyRef: {name: {{ .Values.update.database.secretName }}, key: password}}
+                - name: PGSSLMODE
+                  value: require
+                - name: PGCONNECT_TIMEOUT
+                  value: "10"
+              securityContext:
+                {{- include "randosense-pipeline.securityContext" . | nindent 16 }}
+              volumeMounts:
+                - name: work
+                  mountPath: /work
+              resources:
+                {{- toYaml .Values.update.resources | nindent 16 }}
+{{- end }}

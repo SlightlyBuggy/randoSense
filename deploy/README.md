@@ -117,7 +117,13 @@ It edits data, so it must only ever be reached through Cloudflare Access. The ro
 
 ## Pipeline jobs (`helm/randosense-pipeline`)
 
-CronJobs running the pipeline image (`pipeline/Dockerfile`, `myersc6535/randosense-pipeline`). For now one job: the Garmin Connect sync into the private bronze bucket every 30 minutes (`pipeline/README.md`, "Bronze"). It has its own service account, whose Role allows `get` and `patch` on the `randosense-garmin` Secret and nothing else, so it can save the rotated Garmin session and cannot read any other Secret. Runs never overlap (`concurrencyPolicy: Forbid`): two would race to rotate the same refresh token.
+Jobs running the pipeline image (`pipeline/Dockerfile`, `myersc6535/randosense-pipeline`):
+
+- `garmin-sync` (CronJob, :00 and :30): Garmin Connect into the private bronze bucket (`pipeline/README.md`, "Bronze").
+- `update` (CronJob, :15 and :45): `pipeline.update --derived`, bronze → silver in `randosense-derived` (`pipeline/README.md`, "Silver"). It reads bronze with the read-only token, writes silver with the derived bucket's token, resolves setups as the read-only database role `randosense_pipeline`, and works in an emptyDir, so every run starts from the bucket.
+- `valhalla` (Deployment and Service): map matching for `update`. An init container pulls the tiles from `randosense-derived` with the read-only token; the server (`valhalla_service`, the image pinned to the one in `compose.yaml`) runs non-root on a read-only mount. It is started directly: the image's own startup script would try to rebuild the tiles.
+
+The garmin-sync job's details: It has its own service account, whose Role allows `get` and `patch` on the `randosense-garmin` Secret and nothing else, so it can save the rotated Garmin session and cannot read any other Secret. Runs never overlap (`concurrencyPolicy: Forbid`): two would race to rotate the same refresh token.
 
 ### One-time setup
 
@@ -143,4 +149,8 @@ CronJobs running the pipeline image (`pipeline/Dockerfile`, `myersc6535/randosen
    If the session ever stops working (the job fails signing in), sign in again and replace the Secret the same way.
 4. Image and deploy: `make -C pipeline release TAG=x.y.z`, then `make sync-randosense-pipeline` in `../homelab`.
 5. Check: `make -C pipeline run-job JOB=garmin-sync` starts a run now; read its log with `kubectl logs -n default job/<name it printed>`.
-
+6. For `update` and `valhalla`:
+   - Bucket `randosense-derived`, private, holding the network and Valhalla tiles pushed from a computer (`pipeline/README.md`, "Silver").
+   - Two R2 tokens: a reader (Object Read only on `randosense-bronze` and `randosense-derived`) in `~/.config/randosense/r2-reader.env`, and a writer (Object Read & Write on `randosense-derived` only) in `~/.config/randosense/r2-derived.env`. Create `randosense-reader-r2` and `randosense-derived-r2` from them the same way as `randosense-bronze-r2` above.
+   - Database role: create `randosense-pipeline-db` like the garage's (username `randosense_pipeline`, generated password, label `cnpg.io/reload=true`), sync `randosense-db`, then migrate (0004 grants it read access).
+   - Check: `make -C pipeline run-job JOB=update` and read its log.
