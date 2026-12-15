@@ -243,7 +243,8 @@ class GaragePageTests(DatabaseTestCase):
         self.now += timedelta(hours=2)
         response = self.post("/sensor/install", {
             "sensor": "xiao-1", "bike": "dumont", "mount_location": "rear swing arm",
-            "mount_method": "removable clamp", "axle_offset_mm": "95", "orientation": "", "notes": ""})
+            "mount_method": "removable clamp", "axle": "rear", "axle_offset_mm": "95",
+            "attached_to": "wheel_side", "orientation": "", "notes": ""})
         self.assertEqual(response.status_code, 303)
         setup = self.one("SELECT setup.resolve_setup('dumont', %s)", self.now)
         self.assertEqual(setup["sensors"][0]["axle_offset_mm"], 95)

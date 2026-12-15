@@ -12,8 +12,11 @@ Examples:
     python -m pipeline.setup pressure dumont rear=60 front=55  # front = front, front_left, front_right
     python -m pipeline.setup add tire "marathon racer 26 #2" --model "Marathon Racer" --width-mm 40
     python -m pipeline.setup mount-tire "marathon racer 26 #2" "dumont rear"
+    python -m pipeline.setup wheel-suspension dumont rear swing-arm --pivot-mm 450
     python -m pipeline.setup install-sensor xiao-1 dumont --location "rear swing arm" \\
-        --method "removable clamp" --axle-mm 95
+        --method "removable clamp" --axle rear --axle-mm 95 --attached-to wheel-side
+
+Distances from an axle are horizontal, in mm, positive toward the front of the bike.
 
 Connection: ``--url``, ``$RANDOSENSE_DATABASE_URL``, or the standard ``PG*`` variables.
 """
@@ -32,6 +35,33 @@ import psycopg
 from pipeline.db import connect
 
 POSITIONS = ("front", "rear", "front_left", "front_right")
+SUSPENSION_TYPES = ("none", "swing-arm", "inline")
+ATTACHMENTS = ("wheel-side", "frame")
+
+
+def db_word(choice: str | None) -> str | None:
+    """Command-line spelling (swing-arm) to the database's (swing_arm)."""
+    return None if choice is None else choice.replace("-", "_")
+
+
+def placement_text(sensor: dict[str, Any]) -> str:
+    parts = []
+    offset = sensor.get("axle_offset_mm")
+    axle = (sensor.get("axle") or "").replace("_", " ")
+    if offset is not None and axle:
+        side = "ahead of" if offset > 0 else "behind" if offset < 0 else "at"
+        parts.append(f"{abs(offset)} mm {side} the {axle} axle" if offset else f"at the {axle} axle")
+    elif offset is not None:
+        parts.append(f"{offset} mm from the axle")
+    if sensor.get("attached_to"):
+        parts.append("on the frame" if sensor["attached_to"] == "frame" else "on the wheel side")
+    if sensor.get("wheel_motion_ratio") is not None:
+        parts.append(f"wheel motion ratio {sensor['wheel_motion_ratio']}")
+    elif sensor.get("sprung"):
+        parts.append("sprung")
+    return ", ".join(parts)
+
+
 CASINGS = ("tube", "tubeless", "tubeless_insert")
 
 
@@ -93,6 +123,13 @@ def describe(setup: dict[str, Any], at: datetime) -> str:
     for wheel in setup["wheels"]:
         tire = wheel["tire"]
         size = f"ETRTO {wheel['etrto_bead_seat_mm']}"
+        suspension = wheel.get("suspension")
+        if suspension:
+            kind = suspension["type"].replace("_", " ")
+            if suspension["type"] == "swing_arm":
+                pivot = suspension["pivot_offset_mm"]
+                kind += f", pivot {pivot} mm" if pivot is not None else ", pivot not measured"
+            size += f", {kind}"
         if tire is None:
             lines.append(f"  {wheel['position']:<12} {wheel['wheel']} ({size}), no tire")
             continue
@@ -105,9 +142,13 @@ def describe(setup: dict[str, Any], at: datetime) -> str:
     if not setup["wheels"]:
         lines.append("  no wheels")
     for sensor in setup["sensors"]:
-        offset = f", {sensor['axle_offset_mm']} mm forward of the axle" if sensor["axle_offset_mm"] else ""
-        firmware = f", firmware {sensor['firmware']}" if sensor["firmware"] else ""
-        lines.append(f"  sensor       {sensor['sensor']}: {sensor['mount_location']}, {sensor['mount_method']}{offset}{firmware}")
+        placement = placement_text(sensor)
+        placement = f"; {placement}" if placement else ""
+        firmware = f"; firmware {sensor['firmware']}" if sensor["firmware"] else ""
+        lines.append(
+            f"  sensor       {sensor['sensor']}: {sensor['mount_location']}, {sensor['mount_method']}"
+            f"{placement}{firmware}"
+        )
     if not setup["sensors"]:
         lines.append("  no sensor")
     for component, setting in sorted(setup["suspension"].items()):
@@ -172,10 +213,35 @@ def run(conn: psycopg.Connection, args: argparse.Namespace) -> str:
         return f"{args.wheel} off its bike"
     if command == "install-sensor":
         conn.execute(
-            "SELECT setup.install_sensor(%s, %s, %s, %s, %s, %s, %s, %s)",
-            (args.sensor, args.bike, args.location, args.method, args.axle_mm, args.orientation, args.notes, at),
+            "SELECT setup.install_sensor(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+            (args.sensor, args.bike, args.location, args.method, args.axle, args.axle_mm,
+             db_word(args.attached_to), args.orientation, args.notes, at),
         )
         return f"{args.sensor} on {args.bike}: {args.location}, {args.method}"
+    if command == "correct-placement":
+        conn.execute(
+            "SELECT setup.set_install_placement(%s, %s, %s, %s, %s)",
+            (args.sensor, at, args.axle, args.axle_mm, db_word(args.attached_to)),
+        )
+        return f"{args.sensor}: placement of the install in effect at {at:%Y-%m-%d %H:%M} corrected"
+    if command in ("wheel-suspension", "correct-suspension"):
+        if args.type == "swing-arm" and args.pivot_mm is None:
+            note = " (pivot not measured yet)"
+        elif args.type != "swing-arm" and args.pivot_mm is not None:
+            raise ValueError("--pivot-mm is only for a swing arm")
+        else:
+            note = ""
+        if command == "wheel-suspension":
+            conn.execute(
+                "SELECT setup.set_wheel_suspension(%s, %s, %s, %s, %s)",
+                (args.bike, args.position, db_word(args.type), args.pivot_mm, at),
+            )
+        else:
+            conn.execute(
+                "SELECT setup.correct_wheel_suspension(%s, %s, %s, %s, %s)",
+                (args.bike, args.position, at, db_word(args.type), args.pivot_mm),
+            )
+        return f"{args.bike} {args.position.replace('_', ' ')}: {args.type}{note}"
     if command == "remove-sensor":
         conn.execute("SELECT setup.remove_sensor(%s, %s)", (args.sensor, at))
         return f"{args.sensor} removed"
@@ -252,9 +318,30 @@ def build_parser() -> argparse.ArgumentParser:
     install.add_argument("bike")
     install.add_argument("--location", required=True, help="e.g. rear swing arm")
     install.add_argument("--method", required=True, help="e.g. strap, removable clamp")
-    install.add_argument("--axle-mm", type=Decimal, help="distance forward of the axle in mm")
+    def add_placement(sub: argparse.ArgumentParser) -> None:
+        sub.add_argument("--axle", required=True, choices=POSITIONS, help="axle the distance is measured from")
+        sub.add_argument("--axle-mm", type=Decimal,
+                         help="horizontal distance from that axle in mm, positive toward the front")
+        sub.add_argument("--attached-to", required=True, choices=ATTACHMENTS,
+                         help="wheel-side: swing arm, fork lower, or axle; frame: above the suspension")
+
+    add_placement(install)
     install.add_argument("--orientation")
     install.add_argument("--notes")
+    correct = command("correct-placement", "correct the placement of the install in effect at --at")
+    correct.add_argument("sensor")
+    add_placement(correct)
+
+    for name, help_text in (
+        ("wheel-suspension", "record how a wheel position is suspended, from --at on"),
+        ("correct-suspension", "correct the wheel suspension in effect at --at (a measurement learned later)"),
+    ):
+        sub = command(name, help_text)
+        sub.add_argument("bike")
+        sub.add_argument("position", choices=POSITIONS)
+        sub.add_argument("type", choices=SUSPENSION_TYPES)
+        sub.add_argument("--pivot-mm", type=Decimal,
+                         help="swing arm only: horizontal distance from the axle to the pivot, positive toward the front")
     remove = command("remove-sensor", "take a sensor off its bike")
     remove.add_argument("sensor")
 

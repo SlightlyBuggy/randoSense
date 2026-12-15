@@ -81,7 +81,7 @@
       <input type="hidden" name="sensor" value="{{ sensor.sensor }}">
       <div class="grow">
         <strong>{{ sensor.sensor }}</strong><br>
-        <small>{{ [sensor.mount_location, sensor.mount_method] | select | join(", ") }}{% if sensor.axle_offset_mm is not none %}, {{ sensor.axle_offset_mm }} mm from axle{% endif %}{% if sensor.firmware %} · firmware {{ sensor.firmware }}{% endif %}</small>
+        <small>{{ [sensor.mount_location, sensor.mount_method] | select | join(", ") }}{% if sensor.axle_offset_mm is not none %}, {{ sensor.axle_offset_mm | abs }} mm {{ "ahead of" if sensor.axle_offset_mm > 0 else "behind" if sensor.axle_offset_mm < 0 else "at" }} the {{ (sensor.axle or "") | label }} axle{% endif %}{% if sensor.wheel_motion_ratio is not none %} · motion ratio {{ sensor.wheel_motion_ratio }}{% endif %}{% if sensor.firmware %} · firmware {{ sensor.firmware }}{% endif %}</small>
       </div>
       <button type="submit" class="quiet">Remove</button>
     </form>
@@ -126,7 +126,9 @@
       <label class="field"><span>Bike</span><select name="bike">{% for bike in bikes %}<option{% if bike.bike == s.last_bike %} selected{% endif %}>{{ bike.bike }}</option>{% endfor %}</select></label>
       <label class="field"><span>Mount location</span><input type="text" name="mount_location" value="{{ s.mount_location or '' }}" required></label>
       <label class="field"><span>Mount method</span><input type="text" name="mount_method" value="{{ s.mount_method or '' }}" required></label>
-      <label class="field"><span>Distance from axle (mm)</span><input type="number" name="axle_offset_mm" value="{{ s.axle_offset_mm if s.axle_offset_mm is not none else '' }}" inputmode="decimal" step="any"></label>
+      <label class="field"><span>Measured from axle</span><select name="axle" required>{% for p in positions %}<option value="{{ p }}"{% if p == (s.axle or "rear") %} selected{% endif %}>{{ p | label }}</option>{% endfor %}</select></label>
+      <label class="field"><span>Distance from that axle (mm, + ahead of it, − behind)</span><input type="number" name="axle_offset_mm" value="{{ s.axle_offset_mm if s.axle_offset_mm is not none else '' }}" step="any"></label>
+      <label class="field"><span>Attached to</span><select name="attached_to" required>{% for a in attachments %}<option value="{{ a }}"{% if a == (s.attached_to or "wheel_side") %} selected{% endif %}>{{ "wheel side (swing arm, fork lower, axle)" if a == "wheel_side" else "frame (above the suspension)" }}</option>{% endfor %}</select></label>
       <label class="field"><span>Orientation</span><input type="text" name="orientation" value="{{ s.orientation or '' }}"></label>
       <label class="field"><span>Notes</span><input type="text" name="notes" value="{{ s.notes or '' }}"></label>
       <div class="actions"><button type="submit">Install</button></div>

@@ -106,7 +106,7 @@ def create_app(
             request,
             "index.html",
             {**data, "base": base, "user": request.state.user, "done": done, "error": error,
-             "positions": store.POSITIONS},
+             "positions": store.POSITIONS, "attachments": store.ATTACHMENTS},
             status_code=status,
         )
 
@@ -147,7 +147,8 @@ def create_app(
                                            status=400)
         return await run_in_threadpool(change, request, "installed", lambda conn, now: store.install_sensor(
             conn, field("sensor") or "", field("bike") or "", field("mount_location") or "",
-            field("mount_method") or "", offset, field("orientation"), field("notes"), now))
+            field("mount_method") or "", field("axle") or "", offset, field("attached_to") or "",
+            field("orientation"), field("notes"), now))
 
     @router.post("/sensor/remove")
     async def remove(request: Request) -> Response:

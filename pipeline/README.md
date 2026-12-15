@@ -107,8 +107,13 @@ python -m pipeline.setup show dumont
 python -m pipeline.setup pressure dumont 60                  # every tire on the bike
 python -m pipeline.setup pressure dumont front=55 rear=60    # front covers both trike fronts
 python -m pipeline.setup mount-wheel "aeolus rear" dumont rear --at 2026-12-20T08:00
-python -m pipeline.setup install-sensor xiao-1 dumont --location "rear swing arm" --method "removable clamp" --axle-mm 95
+python -m pipeline.setup install-sensor xiao-1 dumont --location "rear swing arm" --method "removable clamp" \
+    --axle rear --axle-mm 95 --attached-to wheel-side
+python -m pipeline.setup wheel-suspension dumont rear swing-arm --pivot-mm 380 --at 2026-12-10T00:00
+python -m pipeline.setup correct-placement xiao-1 --axle rear --axle-mm 51 --attached-to wheel-side --at 2026-12-10T14:00
 ```
+
+Sensor placement is measured from one axle (`--axle`), horizontally, **positive toward the front of the bike**: a sensor on a rear swing arm ahead of the axle is positive, one on a front fork leg behind the front axle is negative. `--attached-to` says whether it moves with the wheel (`wheel-side`: swing arm, fork leg, dropout) or rides on the frame. Each wheel position records its suspension: `none`, `inline` (the shock is in line with the axle, so a wheel-side sensor moves with the wheel), or `swing-arm` with the pivot's horizontal offset from the axle in the same convention. `resolve_setup` derives `sprung` (frame-mounted on a suspended wheel) and `wheel_motion_ratio`, the share of the axle's vertical travel the sensor sees (1 for inline, `1 − offset / pivot` on a swing arm, unknown until the pivot is measured). `correct-placement` and `correct-suspension` fix the record in effect at `--at` without splitting its history, for measurements taken after the fact.
 
 `pipeline/ride_setup.py` (also run by `ingest`) ties each ride to its setup and writes `ride_setup.json` into the run directory: the sensor (the only one in the database, or `--sensor`), the bike (where that sensor was installed at the ride's start, or `--bike`; later the Garmin gear), the resolved setup, and its SHA-256 fingerprint. Rides on identical setups share a fingerprint; correcting setup history changes the fingerprint of exactly the rides it affects. A ride is **held** when the sensor was not installed at its start (bench and hand-carried tests) or the bike disagrees with the installation; the map leaves held rides out.
 

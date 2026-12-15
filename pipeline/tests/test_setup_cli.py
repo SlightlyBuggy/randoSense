@@ -76,13 +76,29 @@ class CliTests(DatabaseTestCase):
         self.assertIn("racer 26: 60 psi", self.cli("pressure", "dumont", "60", "--at", start))
         self.cli(
             "install-sensor", "xiao-1", "dumont", "--location", "rear swing arm", "--method", "strap",
-            "--axle-mm", "51", "--at", "2026-12-10T14:00:00-06:00",
+            "--axle", "rear", "--axle-mm", "51", "--attached-to", "wheel-side", "--at", "2026-12-10T14:00:00-06:00",
         )
         self.cli("pressure", "dumont", "front=55", "--at", "2026-12-12T08:00:00-06:00")
         shown = self.cli("show", "dumont", "--at", "2026-12-12T09:00:00-06:00")
         self.assertIn("front_left   front left (ETRTO 406): racer 20 left, Marathon Racer 40 mm tube, 55 psi", shown)
         self.assertIn("rear         rear (ETRTO 559): racer 26, Marathon Racer 40 mm tube, 60 psi", shown)
-        self.assertIn("sensor       xiao-1: rear swing arm, strap, 51 mm forward of the axle", shown)
+        self.assertIn("sensor       xiao-1: rear swing arm, strap; 51 mm ahead of the rear axle, on the wheel side", shown)
+
+    def test_suspension_and_placement_commands(self) -> None:
+        self.cli("add", "bike", "dumont")
+        self.cli("add", "sensor", "xiao-1")
+        at = "2026-12-10T00:00:00-06:00"
+        self.cli("wheel-suspension", "dumont", "rear", "swing-arm", "--at", at)
+        self.cli("install-sensor", "xiao-1", "dumont", "--location", "rear swing arm", "--method", "strap",
+                 "--axle", "rear", "--axle-mm", "51", "--attached-to", "wheel-side", "--at", at)
+        self.cli("correct-suspension", "dumont", "rear", "swing-arm", "--pivot-mm", "380", "--at", at)
+        self.cli("correct-placement", "xiao-1", "--axle", "rear", "--axle-mm", "95", "--attached-to",
+                 "wheel-side", "--at", at)
+        shown = self.cli("show", "dumont", "--at", "2026-12-11T00:00:00-06:00")
+        self.assertIn("95 mm ahead of the rear axle, on the wheel side, wheel motion ratio 0.75", shown)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
+            self.cli("wheel-suspension", "dumont", "front_left", "inline", "--pivot-mm", "300")
 
     def test_errors_are_reported_not_raised(self) -> None:
         self.cli("add", "bike", "dumont")

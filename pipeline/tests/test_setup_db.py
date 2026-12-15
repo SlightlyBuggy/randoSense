@@ -76,7 +76,7 @@ class MigrationTests(DatabaseTestCase):
     def test_applies_once_and_then_is_up_to_date(self) -> None:
         from pipeline.db.migrate import migrate
 
-        self.assertEqual(self.applied, ["0001_setup", "0002_garage_role"])
+        self.assertEqual(self.applied, ["0001_setup", "0002_garage_role", "0003_sensor_placement"])
         self.assertEqual(migrate(self.conn), [])
 
     def test_refuses_an_edited_migration(self) -> None:
@@ -114,11 +114,11 @@ def build_dumont(test: DatabaseTestCase) -> None:
         test.sql("SELECT setup.mount_tire(%s, %s, %s)", tire, wheel, start)
         test.sql("SELECT setup.set_pressure(%s, 60, %s)", tire, start)
     test.sql(
-        "SELECT setup.install_sensor('xiao-1', 'dumont', 'rear swing arm', 'strap', 51, at_time => %s)",
+        "SELECT setup.install_sensor('xiao-1', 'dumont', 'rear swing arm', 'strap', 'rear', 51, 'wheel_side', at_time => %s)",
         ts("2026-12-10T12:00:00"),
     )
     test.sql(
-        "SELECT setup.install_sensor('xiao-1', 'dumont', 'rear swing arm', 'removable clamp', 95,"
+        "SELECT setup.install_sensor('xiao-1', 'dumont', 'rear swing arm', 'removable clamp', 'rear', 95, 'wheel_side',"
         " at_time => %s)",
         ts("2026-12-11T12:00:00"),
     )
@@ -197,7 +197,7 @@ class SetupFunctionTests(DatabaseTestCase):
     def test_sensor_bike_at(self) -> None:
         self.assertEqual(self.one("SELECT setup.sensor_bike_at('xiao-1', %s)", ts("2026-12-12T00:00:00")), "dumont")
         self.sql(
-            "SELECT setup.install_sensor('xiao-1', 'q45', 'rear dropout', 'clamp', at_time => %s)",
+            "SELECT setup.install_sensor('xiao-1', 'q45', 'rear dropout', 'clamp', 'rear', 0, 'wheel_side', at_time => %s)",
             ts("2026-12-13T00:00:00"),
         )
         self.assertEqual(self.one("SELECT setup.sensor_bike_at('xiao-1', %s)", ts("2026-12-13T12:00:00")), "q45")
@@ -238,8 +238,72 @@ class SetupFunctionTests(DatabaseTestCase):
             )
 
 
-if __name__ == "__main__":
-    unittest.main()
+
+class PlacementTests(DatabaseTestCase):
+    """Where the sensor sits relative to an axle, and how that wheel is suspended."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        build_dumont(self)
+        start = ts("2026-12-10T00:00:00")
+        self.sql("SELECT setup.set_wheel_suspension('dumont', 'front_left', 'inline', at_time => %s)", start)
+        self.sql("SELECT setup.set_wheel_suspension('dumont', 'rear', 'swing_arm', at_time => %s)", start)
+
+    def sensor(self, at: str) -> dict:
+        return self.one("SELECT setup.resolve_setup('dumont', %s)", ts(at))["sensors"][0]
+
+    def wheel(self, position: str, at: str) -> dict:
+        wheels = self.one("SELECT setup.resolve_setup('dumont', %s)", ts(at))["wheels"]
+        return next(w for w in wheels if w["position"] == position)
+
+    def test_suspension_and_placement_resolve(self) -> None:
+        self.assertEqual(self.wheel("front_left", "2026-12-12T00:00:00")["suspension"],
+                         {"type": "inline", "pivot_offset_mm": None})
+        self.assertIsNone(self.wheel("front_right", "2026-12-12T00:00:00")["suspension"])
+        sensor = self.sensor("2026-12-12T00:00:00")
+        self.assertEqual((sensor["axle"], sensor["attached_to"], sensor["sprung"]), ("rear", "wheel_side", False))
+        self.assertIsNone(sensor["wheel_motion_ratio"])  # pivot not measured yet
+
+    def test_motion_ratio_once_the_pivot_is_known(self) -> None:
+        self.sql("SELECT setup.correct_wheel_suspension('dumont', 'rear', %s, 'swing_arm', 380)",
+                 ts("2026-12-10T00:00:00"))
+        self.assertEqual(self.sensor("2026-12-10T20:00:00")["wheel_motion_ratio"], 0.866)  # 1 - 51/380
+        self.assertEqual(self.sensor("2026-12-11T20:00:00")["wheel_motion_ratio"], 0.75)  # 1 - 95/380
+        # A correction does not split the history: still one row for the rear.
+        self.assertEqual(self.one("SELECT count(*) FROM setup.wheel_suspension WHERE position = 'rear'"), 1)
+
+    def test_inline_wheel_side_moves_with_the_wheel_and_frame_is_sprung(self) -> None:
+        at = ts("2026-12-13T00:00:00")
+        self.sql("SELECT setup.install_sensor('xiao-1', 'dumont', 'front left knuckle', 'clamp',"
+                 " 'front_left', 0, 'wheel_side', at_time => %s)", at)
+        self.assertEqual(self.sensor("2026-12-13T12:00:00")["wheel_motion_ratio"], 1)
+        self.sql("SELECT setup.set_install_placement('xiao-1', %s, 'front_left', -300, 'frame')", at)
+        sensor = self.sensor("2026-12-13T12:00:00")
+        self.assertEqual((sensor["axle_offset_mm"], sensor["sprung"]), (-300, True))
+        self.assertIsNone(sensor["wheel_motion_ratio"])
+
+    def test_unknown_suspension_leaves_sprung_unknown(self) -> None:
+        self.sql("SELECT setup.install_sensor('xiao-1', 'dumont', 'boom', 'clamp', 'front_right', -200, 'frame',"
+                 " at_time => %s)", ts("2026-12-13T00:00:00"))
+        self.assertIsNone(self.sensor("2026-12-13T12:00:00")["sprung"])
+
+    def test_refuses_a_swing_arm_sensor_past_the_pivot_or_behind_the_axle(self) -> None:
+        self.sql("SELECT setup.correct_wheel_suspension('dumont', 'rear', %s, 'swing_arm', 380)",
+                 ts("2026-12-10T00:00:00"))
+        for offset in (400, -20):
+            with self.subTest(offset=offset), self.assertRaises(errors.InvalidParameterValue):
+                self.sql("SELECT setup.install_sensor('xiao-1', 'dumont', 'rear swing arm', 'clamp',"
+                         " 'rear', %s, 'wheel_side', at_time => %s)", offset, ts("2026-12-13T00:00:00"))
+
+    def test_placement_needs_axle_and_attachment(self) -> None:
+        with self.assertRaises(errors.InvalidParameterValue):
+            self.sql("SELECT setup.install_sensor('xiao-1', 'dumont', 'rear', 'clamp', NULL, 10, 'frame')")
+        with self.assertRaises(errors.CheckViolation):
+            self.sql("SELECT setup.set_wheel_suspension('dumont', 'front_right', 'inline', 300)")
+
+    def test_corrections_need_a_record_in_effect(self) -> None:
+        with self.assertRaises(errors.NoDataFound):
+            self.sql("SELECT setup.correct_wheel_suspension('dumont', 'front_right', now(), 'none')")
 
 
 class GarageRoleTests(DatabaseTestCase):
@@ -291,7 +355,24 @@ class GarageRoleTests(DatabaseTestCase):
         with self.assertRaises(errors.InsufficientPrivilege):
             self.garage.execute("SELECT setup._id('bikes', 'dumont')")
 
+    def test_installs_with_placement_but_cannot_change_suspension(self) -> None:
+        self.garage.execute(
+            "SELECT setup.install_sensor('xiao-1', 'q45', 'rear dropout', 'clamp', 'rear', 0, 'wheel_side',"
+            " at_time => %s)", (ts("2026-12-13T00:00:00"),))
+        self.assertEqual(self.one("SELECT setup.sensor_bike_at('xiao-1', %s)", ts("2026-12-13T12:00:00")), "q45")
+        self.garage.execute("SELECT * FROM setup.wheel_suspension")
+        for statement in (
+            "SELECT setup.set_wheel_suspension('dumont', 'rear', 'none')",
+            "SELECT setup.correct_wheel_suspension('dumont', 'rear', now(), 'none')",
+            "SELECT setup.set_install_placement('xiao-1', now(), 'rear', 0, 'frame')",
+        ):
+            with self.subTest(statement=statement), self.assertRaises(errors.InsufficientPrivilege):
+                self.garage.execute(statement)
+
     def test_cannot_create_objects_in_setup(self) -> None:
         with self.assertRaises(errors.InsufficientPrivilege):
             self.garage.execute("CREATE TABLE setup.mine (x int)")
 
+
+if __name__ == "__main__":
+    unittest.main()

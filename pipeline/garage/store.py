@@ -11,6 +11,7 @@ import psycopg
 from psycopg.rows import dict_row
 
 POSITIONS = ("front", "rear", "front_left", "front_right")
+ATTACHMENTS = ("wheel_side", "frame")
 MIN_PSI = Decimal(5)
 MAX_PSI = Decimal(150)
 
@@ -36,8 +37,8 @@ def overview(conn: psycopg.Connection, now: datetime) -> dict[str, Any]:
     }
     idle_sensors = cur.execute(
         """
-        SELECT s.name, last.mount_location, last.mount_method, last.axle_offset_mm,
-               last.orientation, last.notes, lb.name AS last_bike
+        SELECT s.name, last.mount_location, last.mount_method, last.axle, last.axle_offset_mm,
+               last.attached_to, last.orientation, last.notes, lb.name AS last_bike
         FROM setup.sensors s
         LEFT JOIN LATERAL (
             SELECT * FROM setup.sensor_install si WHERE si.sensor_id = s.id
@@ -138,13 +139,17 @@ def set_pressures(conn: psycopg.Connection, bike: str, pressures: dict[str, Deci
 
 
 def install_sensor(conn: psycopg.Connection, sensor: str, bike: str, location: str, method: str,
-                   axle_offset_mm: Decimal | None, orientation: str | None, notes: str | None,
-                   now: datetime) -> None:
+                   axle: str, axle_offset_mm: Decimal | None, attached_to: str,
+                   orientation: str | None, notes: str | None, now: datetime) -> None:
     if not location or not method:
         raise ChangeRefused("mount location and method are required")
+    if axle not in POSITIONS:
+        raise ChangeRefused("choose the axle the distance is measured from")
+    if attached_to not in ATTACHMENTS:
+        raise ChangeRefused("choose whether the sensor is on the wheel side or the frame")
     conn.execute(
-        "SELECT setup.install_sensor(%s, %s, %s, %s, %s, %s, %s, %s)",
-        (sensor, bike, location, method, axle_offset_mm, orientation, notes, now),
+        "SELECT setup.install_sensor(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+        (sensor, bike, location, method, axle, axle_offset_mm, attached_to, orientation, notes, now),
     )
 
 
