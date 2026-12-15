@@ -142,5 +142,5 @@ CronJobs running the pipeline image (`pipeline/Dockerfile`, `myersc6535/randosen
 
    If the session ever stops working (the job fails signing in), sign in again and replace the Secret the same way.
 4. Image and deploy: `make -C pipeline release TAG=x.y.z`, then `make sync-randosense-pipeline` in `../homelab`.
-5. Check: `kubectl create job -n default --from=cronjob/randosense-pipeline-garmin-sync garmin-sync-check` and read its log.
+5. Check: `make -C pipeline run-job JOB=garmin-sync` starts a run now; read its log with `kubectl logs -n default job/<name it printed>`.
 

@@ -41,25 +41,14 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Protocol
 
+from pipeline.bronze import DEFAULT_BUCKET, DEFAULT_R2_ENV, ACTIVITY_PREFIX, FIT_PREFIX, activity_key, fit_key, parse_fit_key
 from pipeline.r2 import Bucket
 
 # The first ride with the sensor mounted (the setup history starts the same day).
 SINCE = date(2026, 12, 10)
 ACTIVITY_TYPE = "cycling"  # Garmin's parent type: road, gravel, mountain, indoor, ...
-DEFAULT_BUCKET = "randosense-bronze"
-DEFAULT_R2_ENV = Path("~/.config/randosense/r2-bronze.env")
 DEFAULT_TOKENS = Path("~/.config/randosense/garmin")
 TOKEN_FILE = "garmin_tokens.json"
-FIT_PREFIX = "fit/"
-ACTIVITY_PREFIX = "activities/"
-
-
-def fit_key(activity_id: str, sha256: str) -> str:
-    return f"{FIT_PREFIX}{activity_id}/{sha256}.fit"
-
-
-def activity_key(activity_id: str) -> str:
-    return f"{ACTIVITY_PREFIX}{activity_id}.json"
 
 
 def extract_fit(download: bytes) -> bytes:
@@ -107,7 +96,7 @@ def sync(
     activities = garmin.get_activities_by_date(since.isoformat(), today.isoformat(), ACTIVITY_TYPE, "asc")
     stored_fit: dict[str, set[str]] = {}
     for key in bucket.list(FIT_PREFIX):
-        activity_id = key[len(FIT_PREFIX):].split("/", 1)[0]
+        activity_id, _ = parse_fit_key(key)
         stored_fit.setdefault(activity_id, set()).add(key)
     described = {key[len(ACTIVITY_PREFIX):-len(".json")] for key in bucket.list(ACTIVITY_PREFIX)}
     counts = {"activities": len(activities), "stored": 0, "changed": 0, "unchanged": 0, "described": 0}

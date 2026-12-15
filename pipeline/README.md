@@ -59,6 +59,14 @@ Bronze keeps every cycling activity as Garmin has it, bench tests included; tell
 
 In the cluster it runs every 30 minutes (`deploy/README.md`). Garmin Connect has no official API for individuals, so this uses the unofficial `garminconnect` library (pinned), signed in as the rider. Sign-in happens once on a computer: `login` asks for the password and any two-factor code, never stores them, and saves only a session token. The session's refresh token rotates, so each run saves the token it ends with; keep exactly one copy in use (in the cluster, the Secret), or the copies invalidate each other. R2 is reached through its S3-compatible API (`pipeline/r2.py`, standard library), since bucket-scoped tokens do not work with Cloudflare's REST API.
 
+To run the pipeline locally from the same files, pull bronze (new or changed files only; each activity's newest file, as `<activity id>_ACTIVITY.fit` with its Garmin description next to it) and ingest from there:
+
+```sh
+python -m pipeline.bronze pull                       # into pipeline/output/bronze/
+python -m pipeline.ingest pipeline/output/bronze/*_ACTIVITY.fit
+make -C pipeline run-job JOB=garmin-sync             # fetch new rides in the cluster now
+```
+
 ```sh
 python -m pipeline.garmin_sync login                 # writes ~/.config/randosense/garmin/garmin_tokens.json
 python -m pipeline.garmin_sync sync                  # R2 credentials from ~/.config/randosense/r2-bronze.env

@@ -3,7 +3,7 @@ IMAGE     := myersc6535/randosense-pipeline
 ROOT      := ..
 HELM_FILE := $(ROOT)/deploy/helm/randosense-pipeline/values.yaml
 
-.PHONY: guard-TAG build push update-helm release deploy
+.PHONY: guard-TAG build push update-helm release deploy run-job
 
 guard-TAG:
 	@[ -n "$(TAG)" ] || (echo "Error: TAG is required -- usage: make <target> TAG=0.1.0" && exit 1)
@@ -23,3 +23,8 @@ release: build push update-helm
 
 deploy:
 	cd $(ROOT)/../homelab && helmfile sync -l name=randosense-pipeline
+
+# Start a cluster job now instead of waiting for its schedule: make -C pipeline run-job JOB=garmin-sync
+run-job:
+	@[ -n "$(JOB)" ] || (echo "Error: JOB is required -- usage: make run-job JOB=garmin-sync" && exit 1)
+	kubectl create job -n default --from=cronjob/randosense-pipeline-$(JOB) $(JOB)-manual-$$(date +%s)

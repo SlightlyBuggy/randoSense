@@ -12,7 +12,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from pipeline.garmin_sync import FileTokens, activity_key, extract_fit, fit_key, sync  # noqa: E402
+from pipeline.bronze import activity_key, fit_key, pull  # noqa: E402
+from pipeline.garmin_sync import FileTokens, extract_fit, sync  # noqa: E402
 from pipeline.r2 import sign  # noqa: E402
 
 EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
@@ -55,18 +56,25 @@ def zipped(name: str, data: bytes) -> bytes:
 
 class FakeBucket:
     def __init__(self) -> None:
-        self.objects: dict[str, bytes] = {}
+        self.data: dict[str, bytes] = {}
+        self.modified: dict[str, str] = {}
+        self.gets: list[str] = []
 
     def list(self, prefix: str = "") -> list[str]:
-        return sorted(k for k in self.objects if k.startswith(prefix))
+        return sorted(k for k in self.data if k.startswith(prefix))
+
+    def objects(self, prefix: str = "") -> list[dict]:
+        return [{"key": k, "size": len(self.data[k]), "last_modified": self.modified[k]} for k in self.list(prefix)]
 
     def put(self, key: str, data: bytes, content_type: str = "") -> None:
-        if key.startswith("fit/") and key in self.objects:
+        if key.startswith("fit/") and key in self.data:
             raise AssertionError(f"overwrote locked {key}")
-        self.objects[key] = data
+        self.data[key] = data
+        self.modified[key] = f"2026-12-15T00:00:{len(self.modified):02d}Z"
 
     def get(self, key: str) -> bytes | None:
-        return self.objects.get(key)
+        self.gets.append(key)
+        return self.data.get(key)
 
 
 class FakeGarmin:
@@ -98,8 +106,8 @@ class SyncTests(unittest.TestCase):
         counts = self.run_sync(garmin, bucket)
         self.assertEqual(garmin.listed, ("2026-12-10", "2026-12-15", "cycling"))
         key = fit_key("101", hashlib.sha256(ride).hexdigest())
-        self.assertEqual(bucket.objects[key], ride)  # the file itself, out of the zip
-        record = json.loads(bucket.objects[activity_key("101")])
+        self.assertEqual(bucket.data[key], ride)  # the file itself, out of the zip
+        record = json.loads(bucket.data[activity_key("101")])
         self.assertEqual((record["fit"], record["gear"]), ([key], [{"displayName": "Dumont"}]))
         self.assertEqual((counts["stored"], counts["unchanged"]), (1, 0))
 
@@ -116,12 +124,12 @@ class SyncTests(unittest.TestCase):
         counts = self.run_sync(garmin, bucket, recheck=True)
         self.assertEqual(counts["changed"], 1)
         self.assertEqual(len(bucket.list("fit/101/")), 2)
-        self.assertEqual(len(json.loads(bucket.objects[activity_key("101")])["fit"]), 2)
+        self.assertEqual(len(json.loads(bucket.data[activity_key("101")])["fit"]), 2)
 
     def test_describes_a_file_stored_before_a_crash(self) -> None:
         ride = fit_bytes(b"ride")
         garmin, bucket = FakeGarmin({"101": ride}), FakeBucket()
-        bucket.objects[fit_key("101", hashlib.sha256(ride).hexdigest())] = ride
+        bucket.data[fit_key("101", hashlib.sha256(ride).hexdigest())] = ride
         counts = self.run_sync(garmin, bucket)
         self.assertEqual((garmin.downloads, counts["described"]), ([], 1))
 
@@ -133,6 +141,31 @@ class SyncTests(unittest.TestCase):
             extract_fit(zipped("1.gpx", b"<gpx/>"))
         with self.assertRaises(ValueError):
             extract_fit(b"<html>sign in</html>")
+
+
+class PullTests(unittest.TestCase):
+    def test_pulls_the_newest_file_once_under_its_ingest_name(self) -> None:
+        garmin, bucket = FakeGarmin({"101": fit_bytes(b"first"), "102": fit_bytes(b"other")}), FakeBucket()
+        sync(garmin, bucket, garmin.download_activity, today=date(2026, 12, 15), log=lambda _: None)
+        garmin.files["101"] = fit_bytes(b"edited on Garmin")
+        sync(garmin, bucket, garmin.download_activity, today=date(2026, 12, 15), recheck=True, log=lambda _: None)
+        with tempfile.TemporaryDirectory() as temp:
+            local = Path(temp) / "bronze"
+            counts = pull(bucket, local, log=lambda _: None)
+            self.assertEqual((counts["activities"], counts["pulled"]), (2, 2))
+            self.assertEqual((local / "101_ACTIVITY.fit").read_bytes(), fit_bytes(b"edited on Garmin"))
+            self.assertEqual(json.loads((local / "102.json").read_text())["activity_id"], "102")
+            bucket.gets.clear()
+            counts = pull(bucket, local, log=lambda _: None)
+            self.assertEqual((counts["pulled"], counts["unchanged"], bucket.gets), (0, 2, []))
+
+    def test_refuses_a_download_that_does_not_match_its_hash(self) -> None:
+        bucket = FakeBucket()
+        bucket.put(fit_key("101", "0" * 64), fit_bytes(b"not what the name says"))
+        with tempfile.TemporaryDirectory() as temp:
+            with self.assertRaises(ValueError):
+                pull(bucket, Path(temp), log=lambda _: None)
+            self.assertFalse((Path(temp) / "101_ACTIVITY.fit").exists())
 
 
 class TokenFileTests(unittest.TestCase):

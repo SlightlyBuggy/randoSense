@@ -1,6 +1,6 @@
 image:
   repository: myersc6535/randosense-pipeline
-  tag: "0.1.0"
+  tag: "0.1.1"
 
 garminSync:
   enabled: true

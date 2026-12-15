@@ -152,7 +152,11 @@ class Bucket:
         self._request("PUT", key, data=data, headers={"Content-Type": content_type})
 
     def list(self, prefix: str = "") -> list[str]:
-        keys: list[str] = []
+        return [o["key"] for o in self.objects(prefix)]
+
+    def objects(self, prefix: str = "") -> list[dict[str, str | int]]:
+        """Every object under the prefix: key, size, and last_modified (ISO 8601, UTC)."""
+        found: list[dict[str, str | int]] = []
         token = None
         while True:
             query = {"list-type": "2", "prefix": prefix}
@@ -162,7 +166,11 @@ class Bucket:
             if status != 200:
                 raise R2Error(f"R2 list {prefix!r} failed: HTTP {status}")
             root = ET.fromstring(body)
-            keys += [c.findtext(f"{S3_NS}Key") for c in root.findall(f"{S3_NS}Contents")]
+            found += [
+                {"key": c.findtext(f"{S3_NS}Key"), "size": int(c.findtext(f"{S3_NS}Size") or 0),
+                 "last_modified": c.findtext(f"{S3_NS}LastModified") or ""}
+                for c in root.findall(f"{S3_NS}Contents")
+            ]
             if root.findtext(f"{S3_NS}IsTruncated") != "true":
-                return keys
+                return found
             token = root.findtext(f"{S3_NS}NextContinuationToken")
