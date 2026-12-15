@@ -16,6 +16,7 @@ from pipeline.heatmap import (  # noqa: E402
     REFERENCE_TEMPERATURE_C,
     build_map,
     fit_speed_exponent,
+    weighted_median,
     PUBLIC_SEGMENT_FIELDS,
     PrivacyArea,
     PrivacyRules,
@@ -106,6 +107,25 @@ class SpeedFitTests(unittest.TestCase):
         self.assertEqual(fit.method, "pooled")
         self.assertAlmostEqual(fit.exponent, 0.5, places=6)
 
+    def test_weights_passes_by_coverage(self) -> None:
+        # Every location agrees on exponent 1 except one sliver pass, which would pull an
+        # unweighted fit well away from it.
+        passes = []
+        for i in range(12):
+            for speed in (4.0, 8.0):
+                passes.append(make_pass(10, i, "f", speed, 600 * speed))
+        sliver = make_pass(10, 0, "f", 8.0, 600 * 4.0 / 20)
+        passes.append(dict(sliver, weight=0.01))
+        self.assertAlmostEqual(fit_speed_exponent(passes).exponent, 1.0, delta=0.02)
+        self.assertLess(fit_speed_exponent([dict(p, weight=1.0) for p in passes]).exponent, 0.9)
+
+    def test_weighted_median(self) -> None:
+        self.assertEqual(weighted_median([(1, 1), (2, 1), (3, 1)]), 2)
+        self.assertEqual(weighted_median([(1, 1), (2, 1), (3, 1), (4, 1)]), 2.5)
+        self.assertEqual(weighted_median([(1, 0.9), (100, 0.2)]), 1)
+        self.assertEqual(weighted_median([(1, 0.2), (100, 0.9)]), 100)
+        self.assertEqual(weighted_median([(5, 0.3)]), 5)
+
     def test_no_fit_from_a_single_pass(self) -> None:
         fit = fit_speed_exponent([make_pass(10, 0, "f", 5.0, 500)])
         self.assertEqual((fit.method, fit.exponent), ("none", 0.0))
@@ -158,8 +178,13 @@ class BuildMapTests(unittest.TestCase):
                     median_log_vib_rms_g=math.log(value / 1000),
                 )
                 rows.append(row)
-            short = dict(rows[0], segment_id="10:2:f", segment_index=2, segment_coverage=0.2)
-            rows.append(short)  # too little coverage: left out
+            short = dict(rows[0], segment_id="10:2:f", segment_index=2, segment_coverage=0.05)
+            rows.append(short)  # a few metres of a segment: left out
+            # A ride turning off partway: counts, weighted by how much it saw.
+            rows.append(dict(rows[0], segment_coverage=0.2, median_log_vib_rms_g=math.log(5.0)))
+            rows.append(dict(rows[0], segment_id="10:3:r", segment_index=3, direction="r",
+                             segment_coverage=0.3, median_log_vib_rms_g=math.log(0.8),
+                             covered_from_m=10, covered_to_m=30))
             with (run / "segment_passes.csv").open("w", newline="", encoding="utf-8") as out:
                 writer = csv.DictWriter(out, fieldnames=PASS_COLUMNS)
                 writer.writeheader()
@@ -180,13 +205,30 @@ class BuildMapTests(unittest.TestCase):
 
             output = root / "map.html"
             summary = build_map(network_path, [run], output)
-            self.assertEqual(summary["segment_count"], 3)
+            self.assertEqual(summary["segment_count"], 4)
+            self.assertEqual(summary["partial_segment_count"], 1)
             self.assertEqual(summary["impact_count"], 1)
             page = output.read_text(encoding="utf-8")
             data = json.loads(re.search(r"const DATA = (.*);\n", page).group(1))
             by_id = {s["id"]: s for s in data["segments"]}
-            self.assertEqual(set(by_id), {"10:0:f", "10:0:r", "10:1:f"})
+            self.assertEqual(set(by_id), {"10:0:f", "10:0:r", "10:1:f", "10:3:r"})
             self.assertEqual(by_id["10:1:f"]["value_mg"], 2000)
+            # The 20% pass at 5000 mg is outweighed by the 90% pass at 600 mg.
+            self.assertEqual(by_id["10:0:f"]["value_mg"], 600)
+            self.assertEqual((by_id["10:0:f"]["passes"], by_id["10:0:f"]["coverage"]), (2, 1.1))
+            self.assertFalse(by_id["10:0:f"]["partial"])
+            # Only a partial pass: still on the map, marked partial.
+            self.assertEqual(by_id["10:3:r"]["value_mg"], 800)
+            self.assertTrue(by_id["10:3:r"]["partial"])
+            # Drawn only where ridden: 10-30 m into segment 3 (which starts ~208.5 m east).
+            [piece] = by_id["10:3:r"]["pieces"]
+            piece_m = sorted(lon * DEG_M for _, lon in piece)
+            self.assertAlmostEqual(piece_m[0], 208.5 + 10, delta=1.0)
+            self.assertAlmostEqual(piece_m[-1], 208.5 + 30, delta=1.0)
+            # Passes without a recorded stretch draw the whole segment.
+            [whole] = by_id["10:1:f"]["pieces"]
+            self.assertAlmostEqual(max(lon * DEG_M for _, lon in whole) - min(lon * DEG_M for _, lon in whole),
+                                   69.5, delta=1.0)
             self.assertEqual(data["impacts"], [
                 {"at": [0.0, 0.0002], "time": "2026-12-10T20:00:00Z", "speed_kmh": 18.0}
             ])
@@ -205,15 +247,15 @@ class BuildMapTests(unittest.TestCase):
             rules = PrivacyRules(zones=(PrivacyZone(0.0, 0.0, 30.0),))
             summary = build_map(network_path, [run], public_output, privacy=rules)
             self.assertTrue(summary["public"])
-            self.assertEqual(summary["segment_count"], 1)
+            self.assertEqual(summary["segment_count"], 2)
             self.assertEqual(summary["withheld_segment_count"], 2)
             page = public_output.read_text(encoding="utf-8")
             data = json.loads(re.search(r"const DATA = (.*);\n", page).group(1))
             self.assertTrue(data["public"])
             self.assertEqual(data["impacts"], [])
-            [segment] = data["segments"]
-            self.assertEqual(segment["id"], "10:1:f")
-            self.assertEqual(set(segment), set(PUBLIC_SEGMENT_FIELDS))
+            self.assertEqual({seg["id"] for seg in data["segments"]}, {"10:1:f", "10:3:r"})
+            for segment in data["segments"]:
+                self.assertEqual(set(segment), set(PUBLIC_SEGMENT_FIELDS))
             self.assertNotIn("2026-12-10", page)
             self.assertNotIn("activit", page.split("const DATA")[0].split("<aside>")[1])
 

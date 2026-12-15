@@ -83,6 +83,45 @@ class SegmentTests(unittest.TestCase):
         self.assertEqual([p.segment_id for p in passes], ["10:1:f", "10:2:f"])
         self.assertEqual([len(p.points) for p in passes], [4, 5])
 
+    def covered(self, records):
+        return [
+            (p.segment_id, row["covered_from_m"], row["covered_to_m"], row["segment_coverage"])
+            for p in self.passes(records)
+            for row in [pass_row("v1", "ride", p)]
+        ]
+
+    def test_covered_stretch_reaches_boundaries_the_ride_crossed(self) -> None:
+        # Eastbound from 40 m to 100 m: crosses the 69.5 m boundary between segments 0 and 1.
+        records = [record(i, metres(40 + 10 * i)) for i in range(7)]
+        [(first, f0, t0, c0), (second, f1, t1, c1)] = self.covered(records)
+        length = self.network.stroke(10).segment_length_m
+        self.assertEqual((first, second), ("10:0:f", "10:1:f"))
+        self.assertAlmostEqual(f0, 40, delta=0.1)
+        self.assertAlmostEqual(t0, length, delta=0.01)  # left across the boundary
+        self.assertEqual(f1, 0.0)                        # entered across it
+        self.assertAlmostEqual(t1, 100 - length, delta=0.1)
+        self.assertAlmostEqual(c0 + c1, 60 / length, delta=0.01)
+
+    def test_westbound_crossing_reaches_the_boundary_from_the_other_side(self) -> None:
+        records = [record(i, metres(100 - 10 * i)) for i in range(7)]
+        [(first, f1, t1, _), (second, f0, t0, _)] = self.covered(records)
+        length = self.network.stroke(10).segment_length_m
+        self.assertEqual((first, second), ("10:1:r", "10:0:r"))
+        self.assertEqual(f1, 0.0)                        # left segment 1 across its start
+        self.assertAlmostEqual(t1, 100 - length, delta=0.1)
+        self.assertAlmostEqual(f0, 40, delta=0.1)
+        self.assertAlmostEqual(t0, length, delta=0.01)  # entered segment 0 across its end
+
+    def test_turning_off_partway_covers_only_the_ridden_stretch(self) -> None:
+        # Rides 50-90 m, then the trace leaves the network (unplaced): no boundary crossed after.
+        records = [record(i, metres(50 + 10 * i)) for i in range(5)] + [record(5, None)]
+        rows = self.covered(records)
+        length = self.network.stroke(10).segment_length_m
+        self.assertEqual(rows[1][0], "10:1:f")
+        self.assertEqual(rows[1][1], 0.0)
+        self.assertAlmostEqual(rows[1][2], 90 - length, delta=0.1)
+        self.assertLess(rows[1][3], 0.5)
+
     def test_westbound_ride_uses_reverse_segments(self) -> None:
         records = [record(i, metres(60 - 10 * i)) for i in range(4)]
         passes = self.passes(records)
@@ -114,11 +153,23 @@ class SegmentTests(unittest.TestCase):
         ]
         placed, counts = place_records(records, self.network)
         self.assertEqual(
-            counts, {"unmatched": 1, "way_not_in_network": 1, "too_far_from_way": 1}
+            counts,
+            {"unmatched": 1, "too_far_from_trace": 0, "way_not_in_network": 1, "too_far_from_way": 1},
         )
         passes = build_passes(placed)
         self.assertEqual([len(p.points) for p in passes], [2, 2, 2, 2])
         self.assertTrue(all(p.segment_id == "10:0:f" for p in passes))
+
+    def test_matches_far_from_the_gps_position_are_not_placed(self) -> None:
+        # Valhalla put records 2-3 on this way while the GPS was 20+ m away: a wrong road.
+        records = [record(i, metres(10 + 10 * i)) for i in range(6)]
+        records[2]["distance_from_trace_m"] = "24.0"
+        records[3]["distance_from_trace_m"] = "49.3"
+        records[4]["distance_from_trace_m"] = "15.0"  # at the limit: kept
+        placed, counts = place_records(records, self.network)
+        self.assertEqual(counts["too_far_from_trace"], 2)
+        self.assertEqual([p is None for p in placed], [False, False, True, True, False, False])
+        self.assertEqual([len(p.points) for p in build_passes(placed)], [2, 2])
 
     def test_pass_statistics_exclude_stopped_points(self) -> None:
         records = [

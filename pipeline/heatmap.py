@@ -6,7 +6,9 @@ enough of a range), with dots where the IMU clipped.
 A provisional stand-in for the gold model in ``docs/DESIGN.md``: there is one setup so far, so
 the setup term is left out, and the speed exponent is fitted from the passes given. Each pass's
 median log RMS is moved to the reference speed with that exponent, and a segment's value is the
-median over its passes. Reads ``segment_passes.csv`` from each run directory and the segment
+median over its passes, each weighted by the share of the segment it covered (a ride that turns
+off halfway still counts, at half weight). Segments that no pass covered at least half of are
+drawn dashed: their value rests on short stretches. Reads ``segment_passes.csv`` from each run directory and the segment
 geometry from ``network.sqlite``, and writes one self-contained HTML page. The page embeds ride
 locations, so keep it with the other generated output.
 
@@ -48,8 +50,11 @@ BANDS = {
 }
 DEFAULT_BAND = "total"
 LOG_G_TO_MG = math.log(1000.0)
-# Passes that saw too little of their segment are left out.
-MIN_COVERAGE = 0.5
+# Each pass is weighted by the share of its segment it covered. Passes below MIN_COVERAGE (a few
+# metres, typically GPS jitter at a turn) or with fewer than MIN_MOVING_POINTS readings are left
+# out; a segment whose passes all covered less than FULL_COVERAGE is marked partial.
+MIN_COVERAGE = 0.1
+FULL_COVERAGE = 0.5
 MIN_MOVING_POINTS = 3
 # The exponent is fitted within locations ridden more than once (either direction) when there
 # are at least this many; otherwise it falls back to a pooled fit across all passes.
@@ -70,7 +75,9 @@ CLASS_COLORS = ("#1976d2", "#3b97f3", "#3fc35d", "#fac746", "#f27617", "#e02c2c"
 DIRECTION_OFFSET_M = 4.0
 # The only segment fields a public page carries. A whitelist, so a field added to the private
 # map later is not published by accident.
-PUBLIC_SEGMENT_FIELDS = ("id", "name", "value_mg", "class", "line")
+PUBLIC_SEGMENT_FIELDS = ("id", "name", "value_mg", "class", "partial", "pieces")
+# Covered stretches of a segment closer than this are drawn as one.
+JOIN_GAP_M = 1.0
 # Privacy rules for --public, kept outside the repo (treat the repo as if it could be made public):
 # {"areas": [{"south": .., "west": .., "north": .., "east": ..}],   lat/lon rectangles
 #  "zones": [{"lat": .., "lon": .., "radius_m": ..}]}                circles
@@ -125,6 +132,14 @@ def load_passes(
                             else None
                         ),
                         "log_value": float(row[value_column]) + LOG_G_TO_MG,
+                        "weight": min(float(row["segment_coverage"]), 1.0),
+                        "segment_length_m": float(row["segment_length_m"] or 0) or None,
+                        # Passes from before covered stretches were recorded span the segment.
+                        "covered": (
+                            (float(row["covered_from_m"]), float(row["covered_to_m"]))
+                            if row.get("covered_from_m") and row.get("covered_to_m")
+                            else None
+                        ),
                     }
                 )
     return passes
@@ -165,11 +180,30 @@ def load_impacts(run_directories: Sequence[Path]) -> list[dict[str, Any]]:
     return impacts
 
 
-def _least_squares(rows: Sequence[tuple[Sequence[float], float]]) -> list[float] | None:
-    """Coefficients of y on already-centred x columns (no intercept), or None if singular."""
+def weighted_mean(values: Sequence[float], weights: Sequence[float]) -> float:
+    return sum(v * w for v, w in zip(values, weights)) / sum(weights)
+
+
+def weighted_median(pairs: Iterable[tuple[float, float]]) -> float:
+    """Median of (value, weight) pairs; with equal weights, the ordinary median."""
+    items = sorted(pairs)
+    half = sum(w for _, w in items) / 2
+    cumulative = 0.0
+    for i, (value, weight) in enumerate(items):
+        cumulative += weight
+        if math.isclose(cumulative, half, rel_tol=1e-9, abs_tol=1e-12) and i + 1 < len(items):
+            return (value + items[i + 1][0]) / 2
+        if cumulative > half:
+            return value
+    return items[-1][0]
+
+
+def _least_squares(rows: Sequence[tuple[Sequence[float], float, float]]) -> list[float] | None:
+    """Weighted coefficients of y on already-centred x columns (no intercept), or None if
+    singular. Rows are (x, y, weight)."""
     k = len(rows[0][0])
-    xtx = [[sum(x[i] * x[j] for x, _ in rows) for j in range(k)] for i in range(k)]
-    xty = [sum(x[i] * y for x, y in rows) for i in range(k)]
+    xtx = [[sum(w * x[i] * x[j] for x, _, w in rows) for j in range(k)] for i in range(k)]
+    xty = [sum(w * x[i] * y for x, y, w in rows) for i in range(k)]
     # Gauss-Jordan elimination with partial pivoting; k is 1 or 2.
     m = [row + [b] for row, b in zip(xtx, xty)]
     for col in range(k):
@@ -188,9 +222,10 @@ def _centred(group: Sequence[dict[str, Any]], use_temperature: bool):
     def xs(p: dict[str, Any]) -> list[float]:
         return [p["log_speed"], p["temperature_c"]] if use_temperature else [p["log_speed"]]
 
-    means = [statistics.fmean(col) for col in zip(*(xs(p) for p in group))]
-    my = statistics.fmean(p["log_value"] for p in group)
-    return [([v - m for v, m in zip(xs(p), means)], p["log_value"] - my) for p in group]
+    weights = [p.get("weight", 1.0) for p in group]
+    means = [weighted_mean(col, weights) for col in zip(*(xs(p) for p in group))]
+    my = weighted_mean([p["log_value"] for p in group], weights)
+    return [([v - m for v, m in zip(xs(p), means)], p["log_value"] - my, p.get("weight", 1.0)) for p in group]
 
 
 def temperature_usable(passes: Sequence[dict[str, Any]]) -> bool:
@@ -343,6 +378,18 @@ def name_at(geometry: StrokeGeometry, position_m: float) -> str:
 # --- map data ---------------------------------------------------------------------------------
 
 
+def covered_pieces(ranges: Iterable[tuple[float, float]], scale: float) -> list[tuple[float, float]]:
+    """Union of covered stretches (segment metres), scaled to drawn distance and joined across
+    small gaps."""
+    pieces: list[list[float]] = []
+    for start, end in sorted((a * scale, b * scale) for a, b in ranges):
+        if pieces and start <= pieces[-1][1] + JOIN_GAP_M:
+            pieces[-1][1] = max(pieces[-1][1], end)
+        else:
+            pieces.append([start, end])
+    return [(a, b) for a, b in pieces if b > a]
+
+
 def roughness_class(value_mg: float) -> int:
     return sum(value_mg >= bound for bound in CLASS_BREAKS_MG)
 
@@ -362,23 +409,41 @@ def build_segments(
         total = polyline_lengths([v for point in geometry.points for v in point])[-1]
         step = total / geometry.segment_count
         start = first["segment_index"] * step
-        line = slice_polyline(geometry.points, start, start + step)
-        if first["direction"] == "r":
-            line.reverse()
-        line = offset_right(line, DIRECTION_OFFSET_M)
-        value = math.exp(statistics.median(normalized_log(p, fit) for p in group))
+        reverse = first["direction"] == "r"
+
+        def drawn(a: float, b: float) -> list[tuple[float, float]]:
+            part = slice_polyline(geometry.points, start + a, start + b)
+            if reverse:
+                part.reverse()
+            return offset_right(part, DIRECTION_OFFSET_M)
+
+        # The whole segment, for privacy checks; and the stretches actually ridden, for drawing.
+        # Segment lengths here (from the drawn geometry) and in the network can differ slightly.
+        length = float(first.get("segment_length_m") or step)
+        ranges = [p.get("covered") or (0.0, length) for p in group]
+        pieces = covered_pieces(ranges, step / length if length > 0 else 1.0)
+        if reverse:
+            pieces.reverse()
+        line = drawn(0.0, step)
+        value = math.exp(weighted_median((normalized_log(p, fit), p.get("weight", 1.0)) for p in group))
+        weights = [p.get("weight", 1.0) for p in group]
         segments.append(
             {
                 "id": segment_id,
                 "name": name_at(geometry, start + step / 2),
                 "value_mg": round(value),
                 "class": roughness_class(value),
-                "measured_mg": round(math.exp(statistics.median(p["log_value"] for p in group))),
-                "speed_kmh": round(math.exp(statistics.fmean(p["log_speed"] for p in group)) * 3.6, 1),
+                "partial": max(weights) < FULL_COVERAGE,
+                "measured_mg": round(math.exp(weighted_median((p["log_value"], p.get("weight", 1.0)) for p in group))),
+                "speed_kmh": round(math.exp(weighted_mean([p["log_speed"] for p in group], weights)) * 3.6, 1),
                 "passes": len(group),
+                "coverage": round(sum(weights), 2),
                 "activities": sorted({p["activity_id"] for p in group}),
                 "first_pass": min(p["start_timestamp"] for p in group),
                 "line": [[round(lat, 6), round(lon, 6)] for lat, lon in line],
+                "pieces": [
+                    [[round(lat, 6), round(lon, 6)] for lat, lon in drawn(a, b)] for a, b in pieces
+                ],
             }
         )
     segments.sort(key=lambda s: s["value_mg"])
@@ -586,17 +651,24 @@ DATA.classes.forEach((c, i) => {
   row.innerHTML = `<span class="swatch" style="background:${c.color}"></span><span class="num">${c.label} mg</span>`;
   legend.appendChild(row);
 });
+if (DATA.segments.some(s => s.partial)) {
+  const row = document.createElement("div");
+  row.innerHTML = `<svg width="22" height="8"><line x1="1" y1="4" x2="21" y2="4" stroke="#888" stroke-width="4" stroke-dasharray="4 7" stroke-linecap="round"/></svg><span>partly ridden segment</span>`;
+  legend.appendChild(row);
+}
 
 const esc = s => String(s).replace(/[&<>"]/g, ch => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[ch]);
 const describe = s => `<b>${esc(s.name || "Unnamed way")}</b><br>`
   + `<span class="num">${s.value_mg.toLocaleString()} mg</span> at ${DATA.reference}`
+  + (s.partial ? `<br><span class="muted">from partial passes only</span>` : "")
   + (DATA.public ? "" : `<br><span class="muted">measured ${s.measured_mg.toLocaleString()} mg at ${s.speed_kmh} km/h · `
-  + `${s.passes} pass${s.passes === 1 ? "" : "es"}<br>${esc(s.id)} · ${s.first_pass.replace("T", " ").replace("Z", " UTC")}</span>`);
+  + `${s.passes} pass${s.passes === 1 ? "" : "es"} (${s.coverage} segment lengths)<br>${esc(s.id)} · ${s.first_pass.replace("T", " ").replace("Z", " UTC")}</span>`);
 
 const layers = {};
 for (const s of DATA.segments) {
-  const style = { color: DATA.classes[s.class].color, weight: 4, opacity: 0.95, lineCap: "round" };
-  const line = L.polyline(s.line, style).addTo(map);
+  const style = { color: DATA.classes[s.class].color, weight: 4, opacity: 0.95, lineCap: "round",
+                  dashArray: s.partial ? "4 7" : null };
+  const line = L.polyline(s.pieces, style).addTo(map);
   line.bindTooltip(describe(s), { sticky: true });
   line.on("mouseover", () => line.setStyle({ weight: 8 }));
   line.on("mouseout", () => line.setStyle({ weight: 4 }));
@@ -611,9 +683,12 @@ const impacts = L.layerGroup(DATA.impacts.map(i =>
       + (i.speed_kmh === null ? "" : ` · ${i.speed_kmh} km/h`) + `</span>`)
 )).addTo(map);
 document.getElementById("impact-count").textContent = DATA.impacts.length;
-if (DATA.public) document.getElementById("impact-toggle").remove();
-document.querySelector("#impact-toggle input").onchange = e =>
-  e.target.checked ? impacts.addTo(map) : impacts.remove();
+if (DATA.public) {
+  document.getElementById("impact-toggle").remove();
+} else {
+  document.querySelector("#impact-toggle input").onchange = e =>
+    e.target.checked ? impacts.addTo(map) : impacts.remove();
+}
 
 const list = document.getElementById("roughest");
 for (const s of DATA.segments.slice(-15).reverse()) {
@@ -730,6 +805,7 @@ def build_map(
         "network_version": version,
         "pass_count": len(passes),
         "segment_count": len(segments),
+        "partial_segment_count": sum(1 for s in segments if s["partial"]),
         "withheld_segment_count": all_segment_count - len(segments),
         "held_activity_ids": held,
         "setup_count": len(fingerprints),
@@ -793,7 +869,8 @@ def main(argv: Iterable[str] | None = None) -> int:
     coef = summary["temperature_coef"]
     temperature = "not fitted" if coef is None else f"{(math.exp(coef) - 1) * 100:+.1f}% per °C"
     print(
-        f"{args.output}: {summary['segment_count']} segments from {summary['pass_count']} passes, "
+        f"{args.output}: {summary['segment_count']} segments "
+        f"({summary['partial_segment_count']} partly ridden) from {summary['pass_count']} passes, "
         f"speed exponent {summary['speed_exponent']:.2f} ({summary['speed_fit']}), "
         f"temperature {temperature}, "
         + (

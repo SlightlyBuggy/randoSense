@@ -8,11 +8,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from pipeline.heatmap import SpeedFit, render_page  # noqa: E402
+from pipeline.heatmap import PUBLIC_SEGMENT_FIELDS, SpeedFit, render_page  # noqa: E402
 from pipeline.publish import files_to_publish, load_credentials  # noqa: E402
 
 SEGMENT = {
-    "id": "10:0:f", "name": "Trail", "value_mg": 700, "class": 1, "line": [[0, 0], [0, 0.001]],
+    "id": "10:0:f", "name": "Trail", "value_mg": 700, "class": 1, "partial": False, "pieces": [[[0, 0], [0, 0.001]]],
     "measured_mg": 650, "speed_kmh": 20.0, "passes": 1, "activities": ["ride"],
     "first_pass": "2026-12-10T20:00:00Z",
 }
@@ -27,7 +27,7 @@ class PublishTests(unittest.TestCase):
     def test_accepts_public_page(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             source = Path(temp_dir)
-            public_segment = {k: SEGMENT[k] for k in ("id", "name", "value_mg", "class", "line")}
+            public_segment = {k: SEGMENT[k] for k in PUBLIC_SEGMENT_FIELDS}
             self.write(source, render_page([public_segment], FIT, ["ride"], public=True))
             self.assertEqual([p.name for p in files_to_publish(source)], ["index.html"])
 
