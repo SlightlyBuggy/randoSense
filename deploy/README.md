@@ -114,3 +114,33 @@ It edits data, so it must only ever be reached through Cloudflare Access. The ro
 
 4. Image and deploy: `make -C pipeline/garage release TAG=x.y.z`; in `../homelab/helmfile.yaml` change the release to `installed: true`, then `make sync-randosense-garage` there.
 5. Check: `https://hunterandmarykate.org/randosense/garage/` asks for an Access login, then shows the page; the same path requested straight from the home IP with the site's Host header answers 403.
+
+## Pipeline jobs (`helm/randosense-pipeline`)
+
+CronJobs running the pipeline image (`pipeline/Dockerfile`, `myersc6535/randosense-pipeline`). For now one job: the Garmin Connect sync into the private bronze bucket every 30 minutes (`pipeline/README.md`, "Bronze"). It has its own service account, whose Role allows `get` and `patch` on the `randosense-garmin` Secret and nothing else, so it can save the rotated Garmin session and cannot read any other Secret. Runs never overlap (`concurrencyPolicy: Forbid`): two would race to rotate the same refresh token.
+
+### One-time setup
+
+1. Bucket: `randosense-bronze`, private (no public r2.dev access), with a bucket lock rule `fit-files-are-permanent`: prefix `fit/`, retention indefinite.
+2. R2 token: R2 → Manage API tokens → Create, permission Object Read & Write, applied to `randosense-bronze` only. Keep it in `~/.config/randosense/r2-bronze.env` (`CLOUDFLARE_R2_ENDPOINT`, `CLOUDFLARE_ACCESS_KEY_ID`, `CLOUDFLARE_SECRET_ACCESS_KEY`) and create the Secret from it without echoing:
+
+   ```sh
+   set -a; . ~/.config/randosense/r2-bronze.env; set +a
+   kubectl create secret generic randosense-bronze-r2 -n default \
+     --from-literal=endpoint="$CLOUDFLARE_R2_ENDPOINT" \
+     --from-literal=access_key_id="$CLOUDFLARE_ACCESS_KEY_ID" \
+     --from-literal=secret_access_key="$CLOUDFLARE_SECRET_ACCESS_KEY"
+   ```
+
+3. Garmin session: `python -m pipeline.garmin_sync login` on a computer, then move the token into the cluster and delete the local copy, so the cluster holds the only one:
+
+   ```sh
+   kubectl create secret generic randosense-garmin -n default \
+     --from-file=garmin_tokens.json="$HOME/.config/randosense/garmin/garmin_tokens.json"
+   rm -r ~/.config/randosense/garmin
+   ```
+
+   If the session ever stops working (the job fails signing in), sign in again and replace the Secret the same way.
+4. Image and deploy: `make -C pipeline release TAG=x.y.z`, then `make sync-randosense-pipeline` in `../homelab`.
+5. Check: `kubectl create job -n default --from=cronjob/randosense-pipeline-garmin-sync garmin-sync-check` and read its log.
+

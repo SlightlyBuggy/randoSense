@@ -1,0 +1,88 @@
+{{- if .Values.garminSync.enabled }}
+{{- $name := printf "%s-garmin-sync" (include "randosense-pipeline.fullname" .) }}
+# The sync's own identity: it may read and update its Garmin session Secret and nothing else.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "randosense-pipeline.labels" . | nindent 4 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "randosense-pipeline.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [{{ .Values.garminSync.tokenSecretName }}]
+    verbs: [get, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "randosense-pipeline.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "randosense-pipeline.labels" . | nindent 4 }}
+spec:
+  schedule: {{ .Values.garminSync.schedule | quote }}
+  # One run at a time: two would race to rotate the same refresh token.
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 600
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 900
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata:
+          labels:
+            {{- include "randosense-pipeline.labels" . | nindent 12 }}
+            app.kubernetes.io/component: garmin-sync
+        spec:
+          serviceAccountName: {{ $name }}
+          restartPolicy: Never
+          volumes:
+            - name: tmp
+              emptyDir: {}
+          containers:
+            - name: garmin-sync
+              image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+              args: [pipeline.garmin_sync, sync, --kube-secret, {{ .Values.garminSync.tokenSecretName | quote }},
+                     --bucket, {{ .Values.garminSync.bucket | quote }}]
+              env:
+                - name: HOME
+                  value: /tmp
+                - name: CLOUDFLARE_R2_ENDPOINT
+                  valueFrom: {secretKeyRef: {name: {{ .Values.bronzeSecretName }}, key: endpoint}}
+                - name: CLOUDFLARE_ACCESS_KEY_ID
+                  valueFrom: {secretKeyRef: {name: {{ .Values.bronzeSecretName }}, key: access_key_id}}
+                - name: CLOUDFLARE_SECRET_ACCESS_KEY
+                  valueFrom: {secretKeyRef: {name: {{ .Values.bronzeSecretName }}, key: secret_access_key}}
+              securityContext:
+                {{- include "randosense-pipeline.securityContext" . | nindent 16 }}
+              volumeMounts:
+                - name: tmp
+                  mountPath: /tmp
+              resources:
+                {{- toYaml .Values.garminSync.resources | nindent 16 }}
+{{- end }}

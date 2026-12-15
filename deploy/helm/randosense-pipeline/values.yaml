@@ -1,0 +1,20 @@
+image:
+  repository: myersc6535/randosense-pipeline
+  tag: "0.1.0"
+
+garminSync:
+  enabled: true
+  # Every 30 minutes; Garmin Connect's API is unofficial, so stay gentle with it.
+  schedule: "*/30 * * * *"
+  bucket: randosense-bronze
+  # Secret (created out of band, never committed) with key garmin_tokens.json: the Garmin Connect
+  # session from `python -m pipeline.garmin_sync login`. The job reads it and writes the refreshed
+  # session back; its Role allows exactly that, on this Secret only.
+  tokenSecretName: randosense-garmin
+  resources:
+    limits: {cpu: 500m, memory: 256Mi}
+    requests: {cpu: 20m, memory: 96Mi}
+
+# Secret (created out of band) with keys endpoint, access_key_id, secret_access_key: an R2 token
+# with object read and write on the bronze bucket only.
+bronzeSecretName: randosense-bronze-r2

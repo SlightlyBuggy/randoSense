@@ -140,8 +140,9 @@ Runs on the home k3s cluster (3 nodes, managed in the `homelab` helmfile). Devel
 - **Batch work runs as Kubernetes CronJobs/Jobs, not long-running services.** Ingest, map matching, and model refits are per-activity or periodic. Start with CronJobs, as in the rain barrel chart; adopt Airflow only if stage dependencies become hard to manage with CronJobs.
 - **Long-running services** are only those that answer requests: Valhalla, and the public map page (`randosense-map`: nginx serving files pulled from the private R2 bucket `randosense-web`, see `deploy/README.md`); the tile server later.
 - **Database:** CloudNativePG cluster with a PostGIS image, 2 instances with required pod anti-affinity, backed up to GCS with barman (same pattern as the rain barrel chart). Silver records, segment passes, setups, and model outputs live here. Replicas protect against node loss, not data loss, so scheduled backups must be verified working (the rain barrel chart's scheduled backups currently are not).
-- **TODO — decide persistence for bronze, silver, and gold.** Leaning toward **Cloudflare R2** (S3-compatible, 10 GB free, no egress fees, Cloudflare already used for DNS) in place of the GCS bucket below. Decide: which layers live in object storage vs PostGIS (e.g. raw FIT in R2; silver tables in PostGIS, or Parquet in R2 with PostGIS for gold and geometry); bucket layout and object keys (activity ID + content hash); how the cluster gets credentials; and whether CNPG backups move to R2 as well. Until decided, outputs stay local under `pipeline/output/`.
-- **Raw FIT storage (provisional, see TODO above):** a dedicated randoSense GCS bucket (bronze), Standard class in `us-central1`, on the existing personal billing account, outside the cluster. Raw ride files are irreplaceable and the nodes use node-local storage over Wi-Fi; Garmin Connect keeps a second copy. Expected cost is $0: FIT files are ~200 KB per ride, well inside the 5 GB always-free allowance, which is shared with the rain barrel database backups (~0.4 GiB in Dec 2026).
+- **Persistence: Cloudflare R2** (S3-compatible, 10 GB free, no egress fees, Cloudflare already used for DNS). Database backups already go there.
+- **Bronze (decided, Dec 2026):** the private bucket `randosense-bronze`, filled by `pipeline.garmin_sync` every 30 minutes: `fit/<activity id>/<sha256>.fit`, the original files, unchanged and made permanent by an R2 bucket lock; `activities/<activity id>.json`, Garmin's summary and gear. Raw ride files are irreplaceable and the nodes use node-local storage over Wi-Fi; Garmin Connect keeps a second copy. Each job's R2 token is scoped to its bucket.
+- **TODO — silver and gold:** a second private bucket for the rebuildable layers (silver per-activity outputs, gold model outputs and the private map), or tables in PostGIS for silver and gold. Until decided, outputs stay local under `pipeline/output/`.
 - **Database backups** must keep continuous WAL archiving enabled and set a `retentionPolicy`; do not copy the rain barrel chart's `skipWalArchiving` annotation. Verify backups with a test restore.
 - **Valhalla:** stateless Deployment, 2 replicas. Routing tiles are built from the OSM extract and either baked into the image or built per pod at startup, because local-path volumes cannot be shared across nodes.
 - **Configuration:** pipeline code reads the Valhalla URL, database DSN, and raw-file storage location from environment variables, so the same code runs under Docker Compose and as cluster Jobs.
@@ -152,8 +153,8 @@ The local prototype in `pipeline/process_activity.py` reads an unchanged FIT fil
 
 ### Stage 1 — Ingest + per-second processing (bronze → silver)
 
-- Scheduled poll of Garmin Connect (`garminconnect` Python library) for new/changed activities
-- Store raw FIT files **unchanged** in object storage (GCS or Cloudflare R2; see the persistence TODO). Raw files are immutable.
+- Scheduled poll of Garmin Connect (`garminconnect` Python library) for new activities: `pipeline.garmin_sync`, a CronJob every 30 minutes
+- Store raw FIT files **unchanged** in the R2 bronze bucket. Raw files are immutable (bucket lock).
 - `pipeline/ingest.py` runs the per-activity chain (silver records → map matching → segment passes) and skips steps whose recorded inputs are unchanged; it is the entry point a cluster Job will run.
 - Parse with `fitdecode` into per-second tables
 - **Idempotent:** keyed on activity ID + content hash; reprocessing is safe
@@ -209,7 +210,7 @@ ln RMS_i = r_s + k_b + α · ln v_i + γ · (T_i − 20 °C) + e_i
 | 0 | Custom data field on Edge 1050 writes a FIT developer field | ✅ Done (Dec 6, 2026) |
 | 1 | XIAO sends values over BLE → appear in FIT | ✅ Done (Dec 6–9): synthetic values first; advertising restarts after a disconnect; missing values recorded as FIT invalid |
 | 2 | Vibration band RMS from onboard IMU, mounted on Dumont | ✅ Done (Dec 9–11): IMU RMS, FIFO batching, status LED, then Packet v1 (low/high bands, peak, clipped flag, sequence number); mounted rides Dec 10 (strapped) and Dec 11 (removable mount) |
-| 3 | Pipeline: ingest, map matching, segment model, heat map | 🟡 In progress: local ingest, Valhalla map matching, map-derived segments, and a prototype heat map (speed-only normalization, clipped-impact markers) work. Still to do: the gold model with the setup term, Garmin Connect polling, persistence (see TODO), cluster deployment |
+| 3 | Pipeline: ingest, map matching, segment model, heat map | 🟡 In progress: local ingest, Valhalla map matching, map-derived segments, and a prototype heat map (speed-only normalization, clipped-impact markers) work. Garmin Connect sync into the R2 bronze bucket runs in the cluster (Dec 15). Still to do: the gold model with the setup term, silver and gold persistence (see TODO), ingest and map jobs in the cluster |
 | 4 | Setup tracking and device identity: setup database, editing front end, phone app for quick changes, firmware reporting orientation, version, board ID, battery | 🟡 In progress: database with tested backups and restores, setup schema and change functions, CLI with the Dumont's history backfilled, per-ride setup resolution with fingerprints, rides without an installed sensor held; garage page built with its restricted database role (Dec 14), waiting on Cloudflare Access before it is deployed. Next: Garmin gear |
 | 5 | Public front end: read-only roughness map on the web | 🟡 Prototype live (Dec 14) at hunterandmarykate.org/randosense/: static page with the home area removed, published to R2 and served from the home cluster. Still to do: vector tiles from the gold model, confidence shading, automatic publishing |
 | 6 | Wind v1: SDP810 pitot (headwind component) | |
@@ -226,7 +227,7 @@ ln RMS_i = r_s + k_b + α · ln v_i + γ · (T_i − 20 °C) + e_i
 
 ## Open questions
 
-- Persistence for bronze, silver, and gold layers: Cloudflare R2 vs GCS, and object storage vs PostGIS per layer (see the TODO under Deployment architecture)
+- Persistence for silver and gold: a second R2 bucket or PostGIS tables (see the TODO under Deployment architecture; bronze is in R2)
 - Final vibration band edges and sample rate (provisional values in packet spec)
 - Whether Calypso documents its BLE protocol (check before buying)
 - Power meter availability per bike (affects energy-model calibration)

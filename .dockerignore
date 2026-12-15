@@ -1,7 +1,12 @@
-# The only image built from this repo is the garage page. Send nothing else to the build:
-# ride data and credentials must never end up in an image.
+# Images built from this repo: the garage page (pipeline/garage/Dockerfile) and the pipeline jobs
+# (pipeline/Dockerfile). Send only their code to the build: ride data, outputs and credentials
+# must never end up in an image.
 *
-!pipeline/__init__.py
+!pipeline/*.py
+!pipeline/requirements.txt
+!pipeline/Dockerfile
 !pipeline/db/__init__.py
+!pipeline/db/*.py
+!pipeline/db/migrations/
 !pipeline/garage/
 **/__pycache__

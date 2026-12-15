@@ -1,0 +1,6 @@
+apiVersion: v2
+name: randosense-pipeline
+description: randoSense pipeline jobs (Garmin Connect sync into the bronze bucket; ingest and the map to follow)
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

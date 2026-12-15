@@ -1,3 +1,5 @@
 fitdecode>=0.10
 osmium>=4.0
 psycopg[binary]>=3.2
+# Unofficial Garmin Connect client (garmin_sync); pinned, since its API changes between releases.
+garminconnect==0.3.2

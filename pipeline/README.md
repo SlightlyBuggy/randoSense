@@ -48,6 +48,23 @@ python -m pipeline.segments pipeline/output/network/<version>/network.sqlite pip
 
 Set `VALHALLA_URL` or pass `--valhalla-url` to use another Valhalla instance. Segment IDs are only comparable within one network version; see the map-matching notes in `docs/DESIGN.md`.
 
+## Bronze: Garmin Connect sync
+
+`pipeline/garmin_sync.py` copies cycling activities from Garmin Connect, from Dec 10, 2026 (the first ride with the sensor mounted) on, into the private R2 bucket `randosense-bronze`, unchanged:
+
+- `fit/<activity id>/<sha256>.fit`: the original FIT file, byte for byte. An R2 bucket lock makes everything under `fit/` permanent: it cannot be overwritten or deleted, even with the sync's own key. If Garmin ever serves a different file for an activity (found with `--recheck`), it is stored next to the first.
+- `activities/<activity id>.json`: Garmin's activity summary and gear, rewritten when the file changes.
+
+Bronze keeps every cycling activity as Garmin has it, bench tests included; telling measurements apart is the setup step's job (rides without an installed sensor are held). An activity already in bronze is not downloaded again.
+
+In the cluster it runs every 30 minutes (`deploy/README.md`). Garmin Connect has no official API for individuals, so this uses the unofficial `garminconnect` library (pinned), signed in as the rider. Sign-in happens once on a computer: `login` asks for the password and any two-factor code, never stores them, and saves only a session token. The session's refresh token rotates, so each run saves the token it ends with; keep exactly one copy in use (in the cluster, the Secret), or the copies invalidate each other. R2 is reached through its S3-compatible API (`pipeline/r2.py`, standard library), since bucket-scoped tokens do not work with Cloudflare's REST API.
+
+```sh
+python -m pipeline.garmin_sync login                 # writes ~/.config/randosense/garmin/garmin_tokens.json
+python -m pipeline.garmin_sync sync                  # R2 credentials from ~/.config/randosense/r2-bronze.env
+python -m pipeline.garmin_sync sync --recheck        # download everything again and compare
+```
+
 ## Ingest (all steps)
 
 `pipeline/ingest.py` runs silver → map matching → segment passes → ride setup for one or more FIT files, skipping steps whose recorded inputs still match (content hash, Valhalla tileset, network version, matched-records hash). The ride-setup step runs when a database is configured (`$RANDOSENSE_DATABASE_URL`, see Database) and is skipped otherwise. With Valhalla running and one network built:
