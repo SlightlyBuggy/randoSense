@@ -16,6 +16,8 @@ from pipeline.heatmap import (  # noqa: E402
     REFERENCE_TEMPERATURE_C,
     build_map,
     fit_speed_exponent,
+    load_passes,
+    motion_ratio,
     weighted_median,
     PUBLIC_SEGMENT_FIELDS,
     PrivacyArea,
@@ -148,7 +150,7 @@ class GeometryTests(unittest.TestCase):
 
     def test_classes_follow_breaks(self) -> None:
         self.assertEqual(
-            [roughness_class(v) for v in (100, 650, 899, 900, 1399, 5000)], [0, 1, 2, 3, 4, 5]
+            [roughness_class(v) for v in (100, 800, 1099, 1100, 1724, 5000)], [0, 1, 2, 3, 4, 5]
         )
 
 
@@ -269,7 +271,7 @@ class BuildMapTests(unittest.TestCase):
             version = network.version
             network.close()
             runs = []
-            for activity, status in (("kept", "resolved"), ("held", "held")):
+            for activity, status in (("kept", "resolved"), ("held", "held"), ("unknown", "resolved")):
                 run = root / activity
                 run.mkdir()
                 row = dict.fromkeys(PASS_COLUMNS, "")
@@ -283,15 +285,30 @@ class BuildMapTests(unittest.TestCase):
                     writer = csv.DictWriter(out, fieldnames=PASS_COLUMNS)
                     writer.writeheader()
                     writer.writerow(row)
+                ratio = 0.5 if activity == "kept" else None
                 (run / "ride_setup.json").write_text(json.dumps({
-                    "activity_id": activity, "status": status,
+                    "activity_id": activity, "status": status, "sensor": "xiao-1",
+                    "setup": {"sensors": [{"sensor": "xiao-1", "wheel_motion_ratio": ratio}]},
                     "setup_fingerprint": "f1" if status == "resolved" else None,
                 }), encoding="utf-8")
                 runs.append(run)
             summary = build_map(network_path, runs, root / "map.html")
-            self.assertEqual(summary["pass_count"], 1)
+            self.assertEqual(summary["pass_count"], 2)
             self.assertEqual(summary["held_activity_ids"], ["held"])
             self.assertEqual((summary["setup_count"], summary["unknown_setup_count"]), (1, 0))
+            self.assertEqual(summary["uncorrected_activity_ids"], ["unknown"])
+            self.assertIn("1 ride not scaled to the axle", (root / "map.html").read_text(encoding="utf-8"))
+            # The sensor moved half as much as the axle: 500 mg measured is 1,000 mg at the axle.
+            passes = load_passes(runs[:1], version, motion_ratios={runs[0]: 0.5})
+            self.assertAlmostEqual(math.exp(passes[0]["log_value"]), 1000.0)
+            self.assertAlmostEqual(math.exp(load_passes(runs[:1], version)[0]["log_value"]), 500.0)
+
+    def test_motion_ratio_comes_from_the_rides_own_sensor(self) -> None:
+        setup = {"status": "resolved", "sensor": "b", "setup": {"sensors": [
+            {"sensor": "a", "wheel_motion_ratio": 0.5}, {"sensor": "b", "wheel_motion_ratio": 0.813}]}}
+        self.assertEqual(motion_ratio(setup), 0.813)
+        self.assertIsNone(motion_ratio({**setup, "status": "held"}))
+        self.assertIsNone(motion_ratio(None))
 
     def test_public_map_refuses_empty_privacy_zones(self) -> None:
         with self.assertRaises(ValueError):

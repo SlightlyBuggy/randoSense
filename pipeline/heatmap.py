@@ -3,9 +3,11 @@
 Packet v1 vibration RMS normalized to a reference speed (and temperature, once rides cover
 enough of a range), with dots where the IMU clipped.
 
-A provisional stand-in for the gold model in ``docs/DESIGN.md``: there is one setup so far, so
-the setup term is left out, and the speed exponent is fitted from the passes given. Each pass's
-median log RMS is moved to the reference speed with that exponent, and a segment's value is the
+A provisional stand-in for the gold model in ``docs/DESIGN.md``: the setup term is left out
+except for the mount position, and the speed exponent is fitted from the passes given. Each
+pass's median log RMS is first scaled to the axle by its ride's wheel motion ratio (a sensor on
+a swing arm moves only that share of the axle's travel; see ``setup.resolve_setup``), then moved
+to the reference speed with that exponent, and a segment's value is the
 median over its passes, each weighted by the share of the segment it covered (a ride that turns
 off halfway still counts, at half weight). Segments that no pass covered at least half of are
 drawn dashed: their value rests on short stretches. Reads ``segment_passes.csv`` from each run directory and the segment
@@ -69,7 +71,9 @@ MIN_TEMPERATURE_SPAN_C = 8.0
 # one colour per class, cool for smooth and warm for rough. The colours are the stops
 # of Garmin's own gradient scale (blue, light blue, green, yellow, orange, red), so the map
 # reads like Garmin's ride maps.
-CLASS_BREAKS_MG = (650, 750, 900, 1100, 1400)
+# Values are at the axle, so the bounds are the first ride's (650, 750, 900, 1100, 1400 mg at
+# its sensor) divided by its mount's motion ratio, 0.813, rounded to 25 mg.
+CLASS_BREAKS_MG = (800, 925, 1100, 1350, 1725)
 CLASS_COLORS = ("#1976d2", "#3b97f3", "#3fc35d", "#fac746", "#f27617", "#e02c2c")
 # Each direction is drawn this far to the right of the way, so both stay visible.
 DIRECTION_OFFSET_M = 4.0
@@ -97,13 +101,32 @@ class SpeedFit:
     temperature_coef: float | None = None
 
 
+def motion_ratio(ride_setup: dict[str, Any] | None) -> float | None:
+    """The ride's sensor's wheel motion ratio, or None when it is not known."""
+    if not ride_setup or ride_setup.get("status") != "resolved":
+        return None
+    for sensor in (ride_setup.get("setup") or {}).get("sensors") or ():
+        if sensor.get("sensor") == ride_setup.get("sensor"):
+            ratio = sensor.get("wheel_motion_ratio")
+            return float(ratio) if ratio else None
+    return None
+
+
 def load_passes(
-    run_directories: Sequence[Path], network_version: str, band: str = DEFAULT_BAND
+    run_directories: Sequence[Path],
+    network_version: str,
+    band: str = DEFAULT_BAND,
+    motion_ratios: dict[Path, float | None] | None = None,
 ) -> list[dict[str, Any]]:
-    """Usable passes from every run, as dicts with parsed numbers (log values in mg)."""
+    """Usable passes from every run, as dicts with parsed numbers (log values in mg).
+
+    A run with a motion ratio has its values scaled to the axle; others are left as measured.
+    """
     value_column = BANDS[band][0]
     passes = []
     for run_directory in run_directories:
+        ratio = (motion_ratios or {}).get(run_directory)
+        log_ratio = math.log(ratio) if ratio else 0.0
         with (run_directory / "segment_passes.csv").open(newline="", encoding="utf-8") as handle:
             for row in csv.DictReader(handle):
                 if row["network_version"] != network_version:
@@ -131,7 +154,8 @@ def load_passes(
                             if row.get("mean_temperature_c")
                             else None
                         ),
-                        "log_value": float(row[value_column]) + LOG_G_TO_MG,
+                        "log_value": float(row[value_column]) + LOG_G_TO_MG - log_ratio,
+                        "motion_ratio": ratio,
                         "weight": min(float(row["segment_coverage"]), 1.0),
                         "segment_length_m": float(row["segment_length_m"] or 0) or None,
                         # Passes from before covered stretches were recorded span the segment.
@@ -714,8 +738,9 @@ def render_page(
     impacts: Sequence[dict[str, Any]] = (),
     band: str = DEFAULT_BAND,
     public: bool = False,
+    uncorrected_count: int = 0,
 ) -> str:
-    reference = f"{REFERENCE_SPEED_M_S * 3.6:.0f} km/h (15 mph)"
+    reference = f"the axle at {REFERENCE_SPEED_M_S * 3.6:.0f} km/h (15 mph)"
     if fit.method == "none":
         fit_text = "Speed not corrected (too few passes)."
     else:
@@ -734,6 +759,11 @@ def render_page(
                 " Temperature not corrected (needs passes from at least "
                 f"{MIN_TEMPERATURE_ACTIVITIES} rides spanning {MIN_TEMPERATURE_SPAN_C:.0f} °C)."
             )
+    if uncorrected_count:
+        fit_text += (
+            f" {uncorrected_count} ride{'s' if uncorrected_count != 1 else ''} not scaled to the"
+            " axle (mount position unknown)."
+        )
     if public:
         summary = f"{len(segments)} segments. {fit_text}"
     else:
@@ -780,7 +810,8 @@ def build_map(
     setups = {run: read_ride_setup(run) for run in run_directories}
     held = sorted(s["activity_id"] for s in setups.values() if s and s["status"] == "held")
     run_directories = [run for run, s in setups.items() if not (s and s["status"] == "held")]
-    passes = load_passes(run_directories, version, band)
+    ratios = {run: motion_ratio(setups[run]) for run in run_directories}
+    passes = load_passes(run_directories, version, band, ratios)
     # Setups of the rides that actually put passes on the map.
     contributing = {p["activity_id"] for p in passes}
     fingerprints = {
@@ -791,6 +822,7 @@ def build_map(
     unknown_setup = sum(
         1 for run in run_directories if setups[run] is None and run_activity_id(run) in contributing
     )
+    uncorrected = sorted({p["activity_id"] for p in passes if p["motion_ratio"] is None})
     fit = fit_speed_exponent(passes)
     strokes = load_strokes(network_path, (p["stroke_id"] for p in passes))
     segments = build_segments(passes, fit, strokes)
@@ -802,7 +834,7 @@ def build_map(
     else:
         impacts = load_impacts(run_directories)
     output.parent.mkdir(parents=True, exist_ok=True)
-    page = render_page(segments, fit, activity_ids, impacts, band, public)
+    page = render_page(segments, fit, activity_ids, impacts, band, public, len(uncorrected))
     output.write_text(page, encoding="utf-8")
     return {
         "public": public,
@@ -814,6 +846,7 @@ def build_map(
         "held_activity_ids": held,
         "setup_count": len(fingerprints),
         "unknown_setup_count": unknown_setup,
+        "uncorrected_activity_ids": uncorrected,
         "activity_ids": activity_ids,
         "speed_exponent": fit.exponent,
         "speed_fit": fit.method,
@@ -865,10 +898,16 @@ def main(argv: Iterable[str] | None = None) -> int:
         print(f"left out, held by ride_setup: {', '.join(summary['held_activity_ids'])}")
     if summary["unknown_setup_count"]:
         print(f"{summary['unknown_setup_count']} run(s) have no ride_setup.json; their setup is unknown")
+    if summary["uncorrected_activity_ids"]:
+        print(
+            "not scaled to the axle (no wheel motion ratio): "
+            + ", ".join(summary["uncorrected_activity_ids"])
+        )
     if summary["setup_count"] > 1:
         print(
-            f"note: {summary['setup_count']} different setups are mixed; "
-            "the per-setup factor is not fitted yet, so their values are not comparable"
+            f"note: {summary['setup_count']} different setups are mixed; values are scaled to the "
+            "axle by each mount's motion ratio, but other setup differences (tires, pressure) are "
+            "not corrected yet"
         )
     coef = summary["temperature_coef"]
     temperature = "not fitted" if coef is None else f"{(math.exp(coef) - 1) * 100:+.1f}% per °C"
