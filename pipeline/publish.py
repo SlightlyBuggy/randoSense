@@ -3,8 +3,8 @@
 
 The bucket is private; the cluster's ``randosense-map`` deployment pulls it and serves it at
 hunterandmarykate.org/randosense/ (see ``deploy/helm/randosense-map``). Only a page built with
-``pipeline.heatmap --public`` is accepted: this refuses any page whose embedded data is not
-marked public, so the private map (timestamps, speeds, the home area) cannot be uploaded by
+``pipeline.heatmap --public`` (or the model page, ``pipeline.model_page``) is accepted: this
+refuses any page whose embedded data is not marked public, so the private map (timestamps, speeds, the home area) cannot be uploaded by
 mistake.
 
 Photos for the project page (JPEG) go in the same directory and are published through here too,

@@ -1,0 +1,541 @@
+#!/usr/bin/env python3
+"""The model page: what the current fit says about how vibration scales with speed and
+temperature, and what tire pressure data has been collected so far. A gold output, published
+next to the map as ``model.html``.
+
+    python -m pipeline.model_page <run-dirs...> --network-version <version> --output model.html
+
+It reads the same passes the map is fitted from (``pipeline.heatmap.ride_passes``) and shows:
+
+- the data gathered: rides that contributed, miles ridden with sensor readings (from each ride's
+  ``silver_records.csv``), and miles of road on the map (each segment once, both directions);
+- the fitted coefficients, b (speed) and c (temperature), each with the range it moves over when
+  any one ride is left out of the fit, which says more about how settled it is than a standard
+  error would: passes from one ride share that day's conditions, so they are not independent;
+- the evidence behind each: passes at the same spot, binned by how much faster or slower they
+  were than the others there, and one point per ride for temperature;
+- the tire pressure on the sensor's axle for each ride, until there is enough of a spread to add
+  a pressure term to the model.
+
+Only aggregates appear: no locations, timestamps, or activity IDs, so the page is safe to publish
+as it is (``pipeline.publish`` checks that it is marked public, like the map). With ``?embed``
+it shows only the headline numbers, for the preview on the project page.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import html
+import json
+import math
+from collections import defaultdict
+from collections.abc import Iterable, Sequence
+from pathlib import Path
+from typing import Any
+
+from pipeline.heatmap import DEFAULT_BAND, ride_passes, run_activity_id
+from pipeline.roughness_model import (
+    MIN_TEMPERATURE_ACTIVITIES,
+    MIN_TEMPERATURE_SPAN_C,
+    REFERENCE_SPEED_M_S,
+    REFERENCE_TEMPERATURE_C,
+    ConditionFit,
+    fit_conditions,
+    known_offset,
+    weighted_mean,
+    within_segment_deviations,
+)
+
+PAGE_NAME = "model.html"
+SPEED_BINS = 10
+# A pressure term needs several rides at each of at least two pressures: with one ride at a
+# pressure, that ride's day-to-day difference would pass for the pressure's effect. Until then the
+# page reports what has been collected.
+MIN_PRESSURE_LEVELS = 2
+MIN_RIDES_PER_PRESSURE = 3
+MPH_PER_M_S = 2.236936
+METERS_PER_MILE = 1609.344
+# Silver columns that carry a Packet v1 reading; a record with either counts as collecting data.
+READING_COLUMNS = ("vib_rms_low_g", "vib_rms_high_g")
+
+
+def rounded(value: float | None, digits: int = 4) -> float | None:
+    return None if value is None else round(value, digits) + 0.0  # + 0.0 turns -0.0 into 0.0
+
+
+def leave_one_out(passes: Sequence[dict[str, Any]]) -> dict[str, list[float]]:
+    """b and c fitted with each ride left out in turn (c only where it could still be fitted)."""
+    speed, temperature = [], []
+    for activity in sorted({p["activity_id"] for p in passes}):
+        fit = fit_conditions([p for p in passes if p["activity_id"] != activity])
+        if fit.method == "none":
+            continue
+        speed.append(fit.speed_exponent)
+        if fit.temperature_coef is not None:
+            temperature.append(fit.temperature_coef)
+    return {"speed": speed, "temperature": temperature}
+
+
+def deviation_rows(passes: Sequence[dict[str, Any]], fit: ConditionFit) -> list[dict[str, Any]]:
+    """The rows the fit was made from: each pass at a spot ridden more than once, as its
+    difference from the other passes there (ln speed, °C, ln vibration), with its ride."""
+    use_temperature = fit.temperature_coef is not None
+    if use_temperature:
+        passes = [p for p in passes if p.get("temperature_c") is not None]
+    locations: dict[tuple[int, int], list[dict[str, Any]]] = defaultdict(list)
+    for p in passes:
+        locations[(p["stroke_id"], p["segment_index"])].append(p)
+    rows = []
+    for group in locations.values():
+        if len(group) < 2:
+            continue
+        for p, (x, y, weight) in zip(group, within_segment_deviations(group, use_temperature)):
+            rows.append({"activity_id": p["activity_id"], "speed": x[0],
+                         "temperature": x[1] if use_temperature else 0.0, "vibration": y,
+                         "weight": weight, "temperature_c": p.get("temperature_c"),
+                         "log_speed": p["log_speed"]})
+    return rows
+
+
+def speed_bins(rows: Sequence[dict[str, Any]], fit: ConditionFit) -> list[dict[str, float]]:
+    """Rows in equal-count bins of relative speed: mean relative speed and vibration (ln), with
+    the temperature term taken out so only speed is left."""
+    c = fit.temperature_coef or 0.0
+    ordered = sorted(rows, key=lambda r: r["speed"])
+    bins = []
+    for i in range(SPEED_BINS):
+        chunk = ordered[i * len(ordered) // SPEED_BINS:(i + 1) * len(ordered) // SPEED_BINS]
+        if not chunk:
+            continue
+        weights = [r["weight"] for r in chunk]
+        bins.append({
+            "speed": weighted_mean([r["speed"] for r in chunk], weights),
+            "vibration": weighted_mean([r["vibration"] - c * r["temperature"] for r in chunk], weights),
+            "passes": len(chunk),
+        })
+    return bins
+
+
+def ride_points(rows: Sequence[dict[str, Any]], fit: ConditionFit) -> list[dict[str, float]]:
+    """One point per ride: its temperature, and how much higher or lower it read (ln) than other
+    rides at the same spots once speed is accounted for. The spread between rides is what the
+    temperature coefficient has to explain."""
+    by_ride: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for r in rows:
+        by_ride[r["activity_id"]].append(r)
+    points = []
+    for ride_rows in by_ride.values():
+        temperatures = [r["temperature_c"] for r in ride_rows if r["temperature_c"] is not None]
+        if not temperatures:
+            continue
+        weights = [r["weight"] for r in ride_rows]
+        points.append({
+            "temperature_c": sum(temperatures) / len(temperatures),
+            "vibration": weighted_mean([r["vibration"] - fit.speed_exponent * r["speed"] for r in ride_rows], weights),
+            "passes": len(ride_rows),
+        })
+    return sorted(points, key=lambda p: p["temperature_c"])
+
+
+def axle_pressure(setup: dict[str, Any] | None) -> float | None:
+    """Pressure of the tire on the axle the ride's sensor was mounted on (psi), if recorded."""
+    if not setup or setup.get("status") != "resolved":
+        return None
+    resolved = setup.get("setup") or {}
+    axle = next((s.get("axle") for s in resolved.get("sensors") or () if s.get("sensor") == setup.get("sensor")), None)
+    if not axle:
+        return None
+    pressures = [float(w["tire"]["pressure_psi"]) for w in resolved.get("wheels") or ()
+                 if (w.get("position") or "").startswith(axle) and (w.get("tire") or {}).get("pressure_psi") is not None]
+    return pressures[0] if len(set(pressures)) == 1 else None
+
+
+def pressure_counts(passes: Sequence[dict[str, Any]], setups: dict[Path, dict[str, Any] | None]) -> list[dict[str, Any]]:
+    """Rides and passes at each tire pressure on the sensor's axle."""
+    pressure_of = {s["activity_id"]: axle_pressure(s) for s in setups.values() if s}
+    rides: dict[float | None, set[str]] = defaultdict(set)
+    counts: dict[float | None, int] = defaultdict(int)
+    for p in passes:
+        psi = pressure_of.get(p["activity_id"])
+        rides[psi].add(p["activity_id"])
+        counts[psi] += 1
+    return [{"psi": psi, "rides": len(rides[psi]), "passes": counts[psi]}
+            for psi in sorted(rides, key=lambda v: (v is None, v or 0))]
+
+
+def sensor_distance_m(run_directory: Path) -> float:
+    """Distance ridden between consecutive records that both carry a sensor reading."""
+    path = run_directory / "silver_records.csv"
+    if not path.exists():
+        return 0.0
+    total, previous = 0.0, None
+    with path.open(newline="", encoding="utf-8") as handle:
+        for row in csv.DictReader(handle):
+            reading = any(row.get(column) for column in READING_COLUMNS)
+            distance = float(row["distance_m"]) if row.get("distance_m") else None
+            if reading and distance is not None and previous is not None and distance > previous:
+                total += distance - previous
+            previous = distance if reading else None
+    return total
+
+
+def data_gathered(passes: Sequence[dict[str, Any]], run_directories: Iterable[Path]) -> dict[str, Any]:
+    """Rides that put passes on the map, miles ridden with readings, and miles of road mapped."""
+    contributing = {p["activity_id"] for p in passes}
+    ridden = sum(sensor_distance_m(run) for run in run_directories if run_activity_id(run) in contributing)
+    lengths = {(p["stroke_id"], p["segment_index"]): p.get("segment_length_m") or 0.0 for p in passes}
+    return {"rides": len(contributing), "ridden_miles": round(ridden / METERS_PER_MILE, 1),
+            "mapped_miles": round(sum(lengths.values()) / METERS_PER_MILE, 1)}
+
+
+def summarize(passes: Sequence[dict[str, Any]], setups: dict[Path, dict[str, Any] | None]) -> dict[str, Any]:
+    """Everything the page shows, as plain numbers (embedded in the page as DATA)."""
+    fit = fit_conditions(passes)
+    rows = deviation_rows(passes, fit) if fit.method == "within-location" else []
+    spread = leave_one_out(passes)
+    temperatures = [p["temperature_c"] for p in passes if p.get("temperature_c") is not None]
+    pressures = pressure_counts(passes, setups)
+    return {
+        "public": True,
+        "page": "model",
+        "data": data_gathered(passes, setups),
+        "rides": len({p["activity_id"] for p in passes}),
+        "passes": len(passes),
+        "fit": {
+            "method": fit.method,
+            "rows": fit.pass_count,
+            "locations": fit.group_count,
+            "speed_exponent": rounded(fit.speed_exponent),
+            "speed_exponent_range": [rounded(min(spread["speed"])), rounded(max(spread["speed"]))] if spread["speed"] else None,
+            "temperature_coef": rounded(fit.temperature_coef, 6),
+            "temperature_coef_range": ([rounded(min(spread["temperature"]), 6), rounded(max(spread["temperature"]), 6)]
+                                       if spread["temperature"] else None),
+        },
+        "reference": {"speed_m_s": REFERENCE_SPEED_M_S, "speed_mph": round(REFERENCE_SPEED_M_S * MPH_PER_M_S, 1),
+                      "temperature_c": REFERENCE_TEMPERATURE_C},
+        "temperature_rule": {"rides": MIN_TEMPERATURE_ACTIVITIES, "span_c": MIN_TEMPERATURE_SPAN_C,
+                             "observed_span_c": round(max(temperatures) - min(temperatures), 1) if temperatures else None},
+        "speed_bins": [{k: rounded(v) if isinstance(v, float) else v for k, v in b.items()} for b in speed_bins(rows, fit)] if rows else [],
+        "ride_points": [{k: rounded(v) if isinstance(v, float) else v for k, v in p.items()} for p in ride_points(rows, fit)],
+        "pressures": pressures,
+        "pressure_ready": len([p for p in pressures if p["psi"] is not None and p["rides"] >= MIN_RIDES_PER_PRESSURE])
+                          >= MIN_PRESSURE_LEVELS,
+        "pressure_rule": {"levels": MIN_PRESSURE_LEVELS, "rides": MIN_RIDES_PER_PRESSURE},
+    }
+
+
+# --- rendering ----------------------------------------------------------------------------------
+
+
+def pct(ln_ratio: float, digits: int = 1) -> str:
+    value = (math.exp(ln_ratio) - 1) * 100
+    if round(value, digits) == 0:
+        return "0%"
+    return f"{'+' if value > 0 else '−'}{abs(value):.{digits}f}%"
+
+
+def speed_effect(b: float) -> str:
+    return pct(b * math.log(1.1))
+
+
+def temperature_effect(c: float) -> str:
+    """Change in vibration for a ride 10 °C colder."""
+    return pct(-10 * c, 1)
+
+
+PLOT = {"width": 560, "height": 300, "left": 66, "right": 16, "top": 16, "bottom": 44}
+RATIO_TICKS = (0.25, 0.33, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 2.0, 3.0, 4.0)
+
+
+def ratio_ticks(low: float, high: float) -> list[float]:
+    """Nice ratios (as ln values) inside [low, high]; at least the 1.0 line."""
+    ticks = [math.log(t) for t in RATIO_TICKS if low <= math.log(t) <= high]
+    if len(ticks) > 7:
+        ticks = ticks[::2] if 0.0 in ticks[::2] else ticks[1::2]
+    return ticks or [0.0]
+
+
+def ratio_label(ln_value: float) -> str:
+    value = math.exp(ln_value)
+    return "same" if abs(value - 1) < 1e-9 else pct(ln_value, 0)
+
+
+def svg_chart(points: list[dict[str, Any]], line: tuple[float, float], x_label: str, y_label: str,
+              x_ticks: list[tuple[float, str]], y_ticks: list[tuple[float, str]],
+              x_range: tuple[float, float], y_range: tuple[float, float], line_label: str, title: str) -> str:
+    """A scatter of points with a fitted line through them. ``points`` carry x, y, and tip (the
+    hover and focus text); ``line`` is (slope, intercept) in data units."""
+    w, h, left, right, top, bottom = (PLOT[k] for k in ("width", "height", "left", "right", "top", "bottom"))
+    x0, x1 = x_range
+    y0, y1 = y_range
+
+    def sx(x: float) -> float:
+        return left + (x - x0) / (x1 - x0) * (w - left - right)
+
+    def sy(y: float) -> float:
+        return top + (y1 - y) / (y1 - y0) * (h - top - bottom)
+
+    parts = [f'<svg viewBox="0 0 {w} {h}" role="img" aria-label="{html.escape(title)}">']
+    for y, label in y_ticks:
+        parts.append(f'<line class="grid" x1="{left}" x2="{w - right}" y1="{sy(y):.1f}" y2="{sy(y):.1f}"/>'
+                     f'<text class="tick" x="{left - 8}" y="{sy(y) + 4:.1f}" text-anchor="end">{html.escape(label)}</text>')
+    for x, label in x_ticks:
+        parts.append(f'<text class="tick" x="{sx(x):.1f}" y="{h - bottom + 18}" text-anchor="middle">{html.escape(label)}</text>')
+    parts.append(f'<line class="axis" x1="{left}" x2="{w - right}" y1="{h - bottom}" y2="{h - bottom}"/>')
+    parts.append(f'<text class="axis-label" x="{(left + w - right) / 2:.1f}" y="{h - 6}" text-anchor="middle">{html.escape(x_label)}</text>')
+    parts.append(f'<text class="axis-label" transform="translate(14 {(top + h - bottom) / 2:.1f}) rotate(-90)" '
+                 f'text-anchor="middle">{html.escape(y_label)}</text>')
+    slope, intercept = line
+    ya, yb = slope * x0 + intercept, slope * x1 + intercept
+    parts.append(f'<line class="fit" x1="{sx(x0):.1f}" y1="{sy(ya):.1f}" x2="{sx(x1):.1f}" y2="{sy(yb):.1f}"/>')
+    # The top-left corner: clear of a rising line and its points.
+    parts.append(f'<text class="fit-label" x="{left + 8}" y="{top + 14}">{html.escape(line_label)}</text>')
+    for p in points:
+        tip = html.escape(p["tip"])
+        parts.append(f'<g class="pt" tabindex="0" aria-label="{tip}" data-tip="{tip}">'
+                     f'<circle class="hit" cx="{sx(p["x"]):.1f}" cy="{sy(p["y"]):.1f}" r="12"/>'
+                     f'<circle class="dot" cx="{sx(p["x"]):.1f}" cy="{sy(p["y"]):.1f}" r="5"/></g>')
+    parts.append("</svg>")
+    return "".join(parts)
+
+
+def padded(values: Iterable[float], minimum_span: float) -> tuple[float, float]:
+    values = list(values)
+    low, high = min(values), max(values)
+    middle, span = (low + high) / 2, max(high - low, minimum_span)
+    return middle - span * 0.6, middle + span * 0.6
+
+
+def speed_chart(data: dict[str, Any]) -> str:
+    bins, b = data["speed_bins"], data["fit"]["speed_exponent"]
+    if not bins:
+        return '<p class="muted">Not enough segments ridden more than once to show this yet.</p>'
+    x_range = padded([p["speed"] for p in bins], 0.2)
+    y_range = padded([p["vibration"] for p in bins] + [b * x for x in x_range], 0.2)
+    points = [{"x": p["speed"], "y": p["vibration"],
+               "tip": f"{ratio_label(p['speed'])} speed: {ratio_label(p['vibration'])} vibration ({p['passes']} passes)"}
+              for p in bins]
+    return svg_chart(points, (b, 0.0), "Speed compared with other passes at the same spot",
+                     "Vibration compared",
+                     [(t, ratio_label(t)) for t in ratio_ticks(*x_range)],
+                     [(t, ratio_label(t)) for t in ratio_ticks(*y_range)],
+                     x_range, y_range, f"fitted: speed^{b:.2f}",
+                     "How vibration changes with speed, from passes over the same segments")
+
+
+def temperature_chart(data: dict[str, Any]) -> str:
+    rides, c = data["ride_points"], data["fit"]["temperature_coef"]
+    if len(rides) < 2:
+        return '<p class="muted">Not enough rides with a temperature reading to show this yet.</p>'
+    x_range = padded([p["temperature_c"] for p in rides], 6.0)
+    y_range = padded([p["vibration"] for p in rides], 0.1)
+    mean_t = sum(p["temperature_c"] for p in rides) / len(rides)
+    slope = c or 0.0
+    points = [{"x": p["temperature_c"], "y": p["vibration"],
+               "tip": f"{p['temperature_c']:.1f} °C ride: {ratio_label(p['vibration'])} vibration ({p['passes']} passes)"}
+              for p in rides]
+    step = 5 if x_range[1] - x_range[0] > 12 else 2
+    x_ticks = [(t, f"{t:.0f} °C") for t in range(math.ceil(x_range[0] / step) * step, math.floor(x_range[1]) + 1, step)]
+    y_ticks = [(t, ratio_label(t)) for t in ratio_ticks(*y_range)] if y_range[1] - y_range[0] > 0.15 else \
+        [(math.log(1 + v / 100), ("+" if v > 0 else "−" if v < 0 else "") + (f"{abs(v)}%" if v else "same"))
+         for v in (-10, -5, 0, 5, 10) if y_range[0] <= math.log(1 + v / 100) <= y_range[1]]
+    label = f"fitted: {temperature_effect(c)} per 10 °C colder" if c is not None else "not fitted yet"
+    return svg_chart(points, (slope, -slope * mean_t), "Average temperature of the ride",
+                     "Vibration compared", x_ticks, y_ticks, x_range, y_range, label,
+                     "Each ride's vibration compared with other rides at the same spots, against its temperature")
+
+
+def render_page(data: dict[str, Any]) -> str:
+    fit, ref = data["fit"], data["reference"]
+    b, c = fit["speed_exponent"], fit["temperature_coef"]
+    b_range = fit["speed_exponent_range"]
+    c_range = fit["temperature_coef_range"]
+    rule = data["temperature_rule"]
+    if c is None:
+        temp_value = "Not fitted yet"
+        temp_note = (f"Needs passes from at least {rule['rides']} rides spanning {rule['span_c']:.0f} °C; "
+                     f"so far {rule['observed_span_c']} °C.") if rule["observed_span_c"] is not None else ""
+    else:
+        effects = sorted([-10 * v for v in c_range]) if c_range else []
+        spread = f"leaving out any one ride, {pct(effects[0])} to {pct(effects[-1])}." if effects else ""
+        if effects and effects[0] < 0 < effects[-1]:
+            temp_value = "No clear effect yet"
+            temp_note = f"Best estimate {temperature_effect(c)} per 10 °C colder; {spread}"
+        else:
+            temp_value = f"{temperature_effect(c)} per 10 °C colder"
+            temp_note = spread[:1].upper() + spread[1:]
+    speed_note = (f"Exponent b = {b:.2f}; leaving out any one ride, {min(b_range):.2f} to {max(b_range):.2f}."
+                  if b_range else f"Exponent b = {b:.2f}.")
+    known = [p for p in data["pressures"] if p["psi"] is not None]
+    pressure_value = ", ".join(f"{p['rides']} at {p['psi']:g} psi" for p in known) or "none recorded"
+    need = data["pressure_rule"]
+    pressure_note = ("Enough rides to start fitting; the term is next." if data["pressure_ready"]
+                     else f"Added to the model once there are {need['rides']}+ rides at each of "
+                          f"{need['levels']}+ pressures.")
+    pressure_rows = "".join(
+        f"<tr><td>{'%g psi' % p['psi'] if p['psi'] is not None else 'not recorded'}</td>"
+        f"<td>{p['rides']}</td><td>{p['passes']:,}</td></tr>" for p in data["pressures"])
+    speed_rows = "".join(f"<tr><td>{ratio_label(p['speed'])}</td><td>{ratio_label(p['vibration'])}</td><td>{p['passes']}</td></tr>"
+                         for p in data["speed_bins"])
+    ride_rows = "".join(f"<tr><td>{p['temperature_c']:.1f} °C</td><td>{ratio_label(p['vibration'])}</td><td>{p['passes']}</td></tr>"
+                        for p in data["ride_points"])
+    gathered = data["data"]
+    data_json = json.dumps(data, sort_keys=True, separators=(",", ":"))
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RandoSense: how vibration scales with speed and temperature</title>
+<style>
+  :root {{ --surface: #ffffff; --text: #1f1f1f; --muted: #5c5c5c; --grid: #e6e6e6; --series: #257de0; --fit: #5c5c5c; }}
+  html, body {{ margin: 0; background: var(--surface); color: var(--text); font: 15px/1.5 system-ui, sans-serif; }}
+  main {{ max-width: 760px; margin: 0 auto; padding: 24px 20px 48px; }}
+  h1 {{ font-size: 1.4rem; margin: 0 0 4px; }}
+  h2 {{ font-size: 1.1rem; margin: 32px 0 8px; }}
+  p {{ margin: 8px 0; }}
+  .muted {{ color: var(--muted); font-size: 0.9rem; }}
+  .tiles {{ display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin: 16px 0; }}
+  .tile {{ border: 1px solid var(--grid); border-radius: 8px; padding: 12px 14px; }}
+  .tile .label {{ color: var(--muted); font-size: 0.85rem; }}
+  .tile .value {{ font-size: 1.35rem; font-weight: 600; margin: 2px 0; }}
+  .tile .note {{ color: var(--muted); font-size: 0.8rem; }}
+  .equation {{ font: 1.05rem/1.6 ui-serif, Georgia, serif; background: #f6f7f9; border-radius: 8px; padding: 12px 16px; }}
+  .equation span {{ white-space: nowrap; }}
+  dl {{ margin: 8px 0; }} dt {{ font-weight: 600; margin-top: 8px; }} dd {{ margin: 0 0 0 16px; color: var(--muted); }}
+  figure {{ margin: 12px 0; }}
+  svg {{ width: 100%; height: auto; display: block; }}
+  .grid, .axis {{ stroke: var(--grid); stroke-width: 1; }}
+  .tick {{ font-size: 11px; fill: var(--muted); font-variant-numeric: tabular-nums; }}
+  .axis-label {{ font-size: 12px; fill: var(--muted); }}
+  .fit {{ stroke: var(--fit); stroke-width: 2; stroke-linecap: round; }}
+  .fit-label {{ font-size: 12px; fill: var(--text); }}
+  .dot {{ fill: var(--series); stroke: var(--surface); stroke-width: 2; }}
+  .hit {{ fill: transparent; }}
+  .pt {{ cursor: default; outline: none; }}
+  .pt:hover .dot, .pt:focus .dot {{ stroke: var(--text); }}
+  #tip {{ position: fixed; pointer-events: none; background: var(--text); color: #fff; font-size: 12px; padding: 4px 8px;
+          border-radius: 4px; display: none; white-space: nowrap; }}
+  details {{ margin: 4px 0 0; font-size: 0.85rem; color: var(--muted); }}
+  table {{ border-collapse: collapse; margin: 6px 0; font-variant-numeric: tabular-nums; }}
+  th, td {{ text-align: left; padding: 2px 16px 2px 0; border-bottom: 1px solid var(--grid); font-size: 0.85rem; }}
+  body.embed main {{ padding: 16px; }}
+  body.embed .full {{ display: none; }}
+  .stats .tile {{ display: flex; flex-direction: column; }}
+  .stats .tile .value {{ order: -1; margin: 0 0 2px; }}
+  h2.group {{ font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin: 20px 0 8px; }}
+  .tiles {{ margin-top: 0; }}
+  body.embed h2.group:first-of-type {{ margin-top: 0; }}
+  body.embed .tiles {{ margin-bottom: 0; }}
+  @media (max-width: 600px) {{
+    .tiles {{ grid-template-columns: 1fr; gap: 8px; }} .tile {{ padding: 10px 12px; }}
+    .tiles.stats {{ grid-template-columns: repeat(3, minmax(0, 1fr)); }}
+    .stats .tile {{ padding: 8px; overflow-wrap: anywhere; }}
+    .stats .tile .value {{ font-size: 1.15rem; }}
+  }}
+</style>
+</head>
+<body>
+<script>if (new URLSearchParams(location.search).has("embed")) document.body.classList.add("embed");</script>
+<main>
+  <div class="full">
+    <h1>How vibration scales with speed and temperature</h1>
+    <p class="muted">The current fit, from {data['passes']:,} segment passes on {data['rides']} rides. Rebuilt whenever a ride is added.</p>
+  </div>
+  <h2 class="group">Data gathered</h2>
+  <div class="tiles stats">
+    <div class="tile"><div class="label">Rides</div><div class="value">{gathered['rides']:,}</div>
+      <div class="note">with sensor data</div></div>
+    <div class="tile"><div class="label">Miles ridden</div><div class="value">{gathered['ridden_miles']:,.1f}</div>
+      <div class="note">with the sensor recording</div></div>
+    <div class="tile"><div class="label">Miles of road mapped</div><div class="value">{gathered['mapped_miles']:,.1f}</div>
+      <div class="note">each road counted once</div></div>
+  </div>
+  <h2 class="group">Findings so far</h2>
+  <div class="tiles">
+    <div class="tile"><div class="label">10% faster</div><div class="value">{speed_effect(b)} vibration</div>
+      <div class="note">{html.escape(speed_note)}</div></div>
+    <div class="tile"><div class="label">Temperature</div><div class="value">{html.escape(temp_value)}</div>
+      <div class="note">{html.escape(temp_note)}</div></div>
+    <div class="tile"><div class="label">Tire pressure</div><div class="value">Being evaluated</div>
+      <div class="note">Rides so far: {html.escape(pressure_value)}. {html.escape(pressure_note)}</div></div>
+  </div>
+  <div class="full">
+    <h2>The model</h2>
+    <div class="equation"><span>ln(<i>RMS</i>) =</span> <span>ln(<i>roughness</i><sub>segment</sub>)</span>
+      <span>+ ln(<i>motion ratio</i>)</span> <span>+ <i>b</i> · ln(<i>speed</i> / {ref['speed_mph']:g} mph)</span>
+      <span>+ <i>c</i> · (<i>temperature</i> − {ref['temperature_c']:g} °C)</span> <span>+ <i>noise</i></span></div>
+    <p class="muted">Vibration multiplies rather than adds: going faster or riding in the cold scales the reading by a
+      percentage, whatever the road. In logarithms those factors become terms that add, so one linear fit finds
+      them all, and a segment's roughness is what is left after the others are taken out. The map shows roughness
+      at {ref['speed_mph']:g} mph and {ref['temperature_c']:g} °C.</p>
+
+    <h2>Speed</h2>
+    <p>Each pass is compared with the other passes over the same segment, so the road itself cancels out. Passes are
+      grouped into {SPEED_BINS} bins of equal size by how much faster or slower they were.</p>
+    <figure>{speed_chart(data)}</figure>
+    <details><summary>Table</summary><table><tr><th>Speed</th><th>Vibration</th><th>Passes</th></tr>{speed_rows}</table></details>
+
+    <h2>Temperature</h2>
+    <p>Temperature changes from day to day, not along a ride, so each ride is one point: how much higher or lower it
+      read than the other rides at the same spots, after the speed correction. With few rides, differences between
+      days (mounting, tires, weather) are hard to tell apart from temperature, so the term enters the model only
+      once rides span at least {rule['span_c']:.0f} °C.</p>
+    <figure>{temperature_chart(data)}</figure>
+    <details><summary>Table</summary><table><tr><th>Ride temperature</th><th>Vibration</th><th>Passes</th></tr>{ride_rows}</table></details>
+
+    <h2>Tire pressure</h2>
+    <p>Pressure is recorded for every ride, from a phone page at the bike. It will become a term in the model once
+      there are enough rides at different pressures over the same roads to tell its effect from the day-to-day
+      spread. Pressure on the tire next to the sensor:</p>
+    <table><tr><th>Pressure</th><th>Rides</th><th>Passes</th></tr>{pressure_rows}</table>
+  </div>
+</main>
+<div id="tip" role="tooltip"></div>
+<script>
+const DATA = {data_json};
+const tip = document.getElementById("tip");
+function show(e, el) {{
+  tip.textContent = el.dataset.tip;
+  tip.style.display = "block";
+  const r = el.getBoundingClientRect();
+  const x = e && e.clientX !== undefined ? e.clientX : r.left + r.width / 2;
+  const y = e && e.clientY !== undefined ? e.clientY : r.top;
+  tip.style.left = Math.max(4, Math.min(x + 12, innerWidth - tip.offsetWidth - 4)) + "px";
+  tip.style.top = Math.max(4, y - 32) + "px";
+}}
+for (const el of document.querySelectorAll(".pt")) {{
+  el.addEventListener("pointermove", (e) => show(e, el));
+  el.addEventListener("focus", () => show(null, el));
+  el.addEventListener("pointerleave", () => (tip.style.display = "none"));
+  el.addEventListener("blur", () => (tip.style.display = "none"));
+}}
+</script>
+</body>
+</html>
+"""
+
+
+def build_model_page(run_directories: Sequence[Path], network_version: str, output: Path,
+                     band: str = DEFAULT_BAND) -> dict[str, Any]:
+    passes, setups, _held = ride_passes(run_directories, network_version, band)
+    data = summarize(passes, setups)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(render_page(data), encoding="utf-8")
+    return data
+
+
+def main(argv: Iterable[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("run_directories", type=Path, nargs="+")
+    parser.add_argument("--network-version", required=True)
+    parser.add_argument("--output", type=Path, default=Path("pipeline/output/public") / PAGE_NAME)
+    args = parser.parse_args(argv)
+    data = build_model_page(args.run_directories, args.network_version, args.output)
+    print(f"wrote {args.output}: b = {data['fit']['speed_exponent']}, c = {data['fit']['temperature_coef']}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

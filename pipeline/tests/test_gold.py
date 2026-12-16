@@ -56,9 +56,11 @@ class GoldTests(unittest.TestCase):
         self.assertTrue(self.run_gold()["built"])
         self.assertIn("gold/heatmap.html", self.derived.data)
         self.assertIn("gold/manifest.json", self.derived.data)
-        self.assertEqual(self.web.puts, ["index.html"])
+        self.assertEqual(self.web.puts, ["index.html", "model.html"])
         page = self.web.data["index.html"].decode()
         self.assertIn('"public":true', page)
+        self.assertIn("gold/public/model.html", self.derived.data)
+        self.assertIn('"page":"model"', self.web.data["model.html"].decode())
 
         self.derived.downloads.clear()
         self.assertFalse(self.run_gold()["built"])  # nothing changed: no rebuild, no network download
@@ -93,7 +95,7 @@ class GoldTests(unittest.TestCase):
                        log=lambda _: None)
         self.assertNotIn("gold/manifest.json", self.derived.data)
         self.assertTrue(self.run_gold()["built"])
-        self.assertEqual(self.web.puts, ["index.html"])
+        self.assertEqual(self.web.puts, ["index.html", "model.html"])
 
     def test_refuses_without_privacy_rules(self) -> None:
         self.run_update()

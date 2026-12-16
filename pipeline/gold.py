@@ -12,9 +12,11 @@
    rules. If gold was already built from exactly these, nothing is rebuilt (``--force`` to
    rebuild anyway), so the 155 MB network is only downloaded when something changed.
 3. ``pipeline.heatmap``: the private map (``<output>/gold/heatmap.html``) and the public page
-   (``<output>/public/index.html``, privacy rules required, as always).
-4. With ``--derived``: push both under ``gold/``, then ``gold/manifest.json`` with the fingerprint.
-5. With ``--publish``: ``pipeline.publish`` the public page (only if its content changed). The
+   (``<output>/public/index.html``, privacy rules required, as always); ``pipeline.model_page``:
+   the fitted speed and temperature factors and the tire pressures collected
+   (``<output>/public/model.html``, aggregates only, so one page serves both).
+4. With ``--derived``: push them under ``gold/``, then ``gold/manifest.json`` with the fingerprint.
+5. With ``--publish``: ``pipeline.publish`` the public pages (only those whose content changed). The
    manifest is pushed after publishing, so a failed publish is retried on the next run.
 
 Only one side should publish at a time: pause the cluster's job (``make -C pipeline pause-map``)
@@ -33,7 +35,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from pipeline import bronze, derived, heatmap, publish, roughness_model
+from pipeline import bronze, derived, heatmap, model_page, publish, roughness_model
 from pipeline.ingest import find_network
 from pipeline.r2 import Bucket, R2Error
 
@@ -59,7 +61,7 @@ def current_runs(output_root: Path, newest: dict[str, str]) -> list[Path]:
 
 
 def fingerprint(runs: Sequence[Path], network_version: str, privacy_path: Path) -> dict[str, Any]:
-    code = [heatmap.__file__, roughness_model.__file__]
+    code = [heatmap.__file__, model_page.__file__, roughness_model.__file__]
     inputs = {
         "runs": {
             run.name: {name: sha256_bytes((run / name).read_bytes())
@@ -109,13 +111,18 @@ def build(
     public = heatmap.build_map(network_path, runs, public_page, privacy=heatmap.load_privacy_rules(privacy_path))
     log(f"gold: {private['segment_count']} segments from {len(runs)} rides; public page "
         f"{public['segment_count']} segments ({public['withheld_segment_count']} withheld for privacy)")
+    model_path = public_page.parent / model_page.PAGE_NAME
+    model = model_page.build_model_page(runs, version, model_path)
+    log(f"model page: speed exponent {model['fit']['speed_exponent']}, "
+        f"temperature {model['fit']['temperature_coef']} per °C")
     manifest = {**built, "built_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 "private": {k: private[k] for k in ("segment_count", "pass_count", "held_activity_ids",
                                                     "setup_count", "speed_exponent", "temperature_coef")},
                 "public_segment_count": public["segment_count"]}
     if derived_bucket is not None:
         derived.push_files(derived_bucket, [(gold_dir / PRIVATE_MAP, GOLD + PRIVATE_MAP),
-                                            (public_page, GOLD + "public/index.html")], log)
+                                            (public_page, GOLD + "public/index.html"),
+                                            (model_path, GOLD + "public/" + model_page.PAGE_NAME)], log)
     if web_bucket is not None:
         published = publish.publish(web_bucket, public_page.parent, log)
         log(f"published {published} file(s)" if published else "public page already published")

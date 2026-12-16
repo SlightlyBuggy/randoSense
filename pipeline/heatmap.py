@@ -740,6 +740,23 @@ def render_page(
     )
 
 
+def ride_passes(
+    run_directories: Sequence[Path], network_version: str, band: str = DEFAULT_BAND
+) -> tuple[list[dict[str, Any]], dict[Path, dict[str, Any] | None], list[str]]:
+    """The passes the model is fitted from, each run's ride setup, and the rides held back.
+
+    Rides held by pipeline.ride_setup (no sensor installed, or the bike disagrees with the
+    installation) stay off the map until the setup history is fixed. Rides with no
+    ride_setup.json (no database configured) are used, with their setup unknown. The returned
+    setups cover only the runs used.
+    """
+    setups = {run: read_ride_setup(run) for run in run_directories}
+    held = sorted(s["activity_id"] for s in setups.values() if s and s["status"] == "held")
+    used = {run: s for run, s in setups.items() if not (s and s["status"] == "held")}
+    ratios = {run: motion_ratio(s) for run, s in used.items()}
+    return load_passes(list(used), network_version, band, ratios), used, held
+
+
 def build_map(
     network_path: Path,
     run_directories: Sequence[Path],
@@ -756,14 +773,8 @@ def build_map(
         version = network.version
     finally:
         network.close()
-    # Rides held by pipeline.ride_setup (no sensor installed, or the bike disagrees with the
-    # installation) stay off the map until the setup history is fixed. Rides with no
-    # ride_setup.json (no database configured) are used, with their setup unknown.
-    setups = {run: read_ride_setup(run) for run in run_directories}
-    held = sorted(s["activity_id"] for s in setups.values() if s and s["status"] == "held")
-    run_directories = [run for run, s in setups.items() if not (s and s["status"] == "held")]
-    ratios = {run: motion_ratio(setups[run]) for run in run_directories}
-    passes = load_passes(run_directories, version, band, ratios)
+    passes, setups, held = ride_passes(run_directories, version, band)
+    run_directories = list(setups)
     # Setups of the rides that actually put passes on the map.
     contributing = {p["activity_id"] for p in passes}
     fingerprints = {

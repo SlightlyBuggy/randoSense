@@ -126,10 +126,13 @@ writes `pipeline/output/public/index.html`, the only page meant for the web. Eve
 
 ## Gold: maps built from silver
 
-`pipeline/gold.py` builds the private map and the public page from each ride's current run (the run built from the ride's newest bronze file), and with `--publish` publishes the public page. It fingerprints its inputs (segment passes, setups, clipped-impact records, network version, the model and page code, the privacy rules) and rebuilds only when one changed. The cluster runs `gold --derived --publish` half-hourly, ten minutes after `update`: gold is kept in `randosense-derived` under `gold/` (`heatmap.html`, `public/index.html`, `manifest.json`), and the manifest is written after publishing, so a failed publish is retried.
+`pipeline/gold.py` builds the private map, the public page, and the model page from each ride's current run (the run built from the ride's newest bronze file), and with `--publish` publishes the public pages. It fingerprints its inputs (segment passes, setups, clipped-impact records, network version, the model and page code, the privacy rules) and rebuilds only when one changed. The cluster runs `gold --derived --publish` half-hourly, ten minutes after `update`: gold is kept in `randosense-derived` under `gold/` (`heatmap.html`, `public/index.html`, `public/model.html`, `manifest.json`), and the manifest is written after publishing, so a failed publish is retried.
+
+
+The model page (`pipeline/model_page.py`, served at `/randosense/model.html`) shows the data gathered (rides on the map, miles ridden with sensor readings, miles of road mapped with each road counted once) and what the current fit says: the speed exponent b and temperature coefficient c, each with the range it moves over when any one ride is left out (passes from one ride share that day's conditions, so a per-pass standard error would overstate the certainty), the binned passes behind b, one point per ride behind c, and the rides and passes at each tire pressure on the sensor's axle. Pressure is reported as "being evaluated" until there are at least 3 rides at each of 2 pressures. It holds only aggregates (no locations, times, or activity IDs), so the same page serves both sides; `?embed` shows only the headline numbers, for the project page's preview.
 
 ```sh
-python -m pipeline.gold                        # local: pipeline/output/gold/heatmap.html and public/index.html
+python -m pipeline.gold                        # local: pipeline/output/gold/heatmap.html, public/index.html and model.html
 python -m pipeline.derived pull-gold           # the cluster's private map, into pipeline/output/gold/
 make -C pipeline run-job JOB=gold              # rebuild and publish in the cluster now
 ```
