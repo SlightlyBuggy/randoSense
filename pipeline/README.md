@@ -173,6 +173,14 @@ Sensor placement is measured from one axle (`--axle`), horizontally, **positive 
 python -m pipeline.ride_setup pipeline/output/<activity-id>-<hash> ...
 ```
 
+### Contributors
+
+Friends who ride with a randoSense sensor are contributors (migration `0005_contributors`). Contributor 1 is the owner, who owns everything recorded before them. Every bike, wheel, tire and sensor belongs to one contributor, and names are unique per contributor, so two riders can both have a bike called `dumont`.
+
+- Each session **acts for one contributor**: `SET randosense.contributor = '<id>'`. Without it a session acts for the owner, so the command line, the garage page and the pipeline work as before. The name-based functions (`set_pressure`, `resolve_setup`, `sensor_bike_at`, ...) find things among the acting contributor's only, so they can never connect one rider's tire to another rider's wheel.
+- Row-level security limits every role but the owner (the app user) to the acting contributor's rows. The contributor page's role, `randosense_contributor`, must set the contributor before anything works; it sets it from the verified Access token, so the database trusts the page for who is signed in and limits it to that one rider. It reads its rows, adds bikes, wheels and tires (`add_bike`, `add_wheel`, `add_tire`), and calls the change functions, including suspension geometry and sensor placement; it never sees `setup.contributors`.
+- The owner adds each sensor for its contributor (`SET randosense.contributor` then `INSERT INTO setup.sensors`), and onboards contributors through `setup.add_contributor(email)` and `setup.set_privacy_ready(id)` (the garage role may call both). Emails are stored lowercase and only in `setup.contributors`; the pipeline role can read `privacy_ready_at` but not the email. `setup.delete_contributor(id)` removes a contributor and their whole setup history (owner only, not contributor 1); their ride files are deleted from storage separately.
+
 `python -m pipeline.setup --help` lists every command (`add`, `mount-tire`, `remove-sensor`, `firmware`, `suspension`, `load`, ...).
 
 ### Garage page
@@ -206,6 +214,6 @@ RANDOSENSE_TEST_DATABASE_URL=postgresql://postgres:test@localhost:55432/postgres
   python -m unittest discover -s pipeline/tests -v
 ```
 
-They create the `randosense_garage` role on that server if it is missing (in the cluster it is a managed role).
+They create the `randosense_garage`, `randosense_pipeline` and `randosense_contributor` roles on that server if they are missing (in the cluster they are managed roles).
 
 The shared machine-readable Packet v1 vectors are in `test-vectors/packet-v1.csv`.

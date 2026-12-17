@@ -52,7 +52,13 @@ def ride_start(run_directory: Path) -> datetime:
 
 
 def only_sensor(conn: psycopg.Connection) -> str:
-    names = [row[0] for row in conn.execute("SELECT name FROM setup.sensors ORDER BY name")]
+    # The acting contributor's sensors (contributor 1, the owner, unless the session sets another).
+    names = [
+        row[0]
+        for row in conn.execute(
+            "SELECT name FROM setup.sensors WHERE contributor_id = setup.acting_contributor() ORDER BY name"
+        )
+    ]
     if len(names) != 1:
         raise ValueError(
             f"the database has {len(names)} sensors ({', '.join(names) or 'none'}); "

@@ -59,7 +59,7 @@ Postgres 17 with PostGIS for setup tracking (and later the heat map and gold mod
   - `barman/`: continuous WAL archiving plus a daily base backup at 03:00, kept 30 days (point-in-time restore).
   - `pg_dump/`: a nightly `pg_dump --format=custom` at 03:30, kept 60 days.
 - A backup counts only after a test restore has worked (see below).
-- Login roles besides the app owner are CNPG managed roles (`roles` in the values), each with a basic-auth Secret created out of band. Migrations grant them what they may do; create the role before running the migration that mentions it.
+- Login roles besides the app owner are CNPG managed roles (`roles` in the values), each with a basic-auth Secret created out of band. Migrations grant them what they may do; create the role before running the migration that mentions it. Migration 0005 needs `randosense_contributor` (the contributor page's role): create the Secret `randosense-contributor-db` like the garage's below (username `randosense_contributor`), sync this chart, then migrate.
 
 ### One-time setup
 
