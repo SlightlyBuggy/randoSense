@@ -196,6 +196,8 @@ Friends who ride with a randoSense sensor are contributors (migration `0005_cont
 - Row-level security limits every role but the owner (the app user) to the acting contributor's rows. The contributor page's role, `randosense_contributor`, must set the contributor before anything works; it sets it from the verified Access token, so the database trusts the page for who is signed in and limits it to that one rider. It reads its rows, adds bikes, wheels and tires (`add_bike`, `add_wheel`, `add_tire`), and calls the change functions, including suspension geometry and sensor placement; it never sees `setup.contributors`.
 - The owner adds each sensor for its contributor (`SET randosense.contributor` then `INSERT INTO setup.sensors`), and onboards contributors through `setup.add_contributor(email)` and `setup.set_privacy_ready(id)` (the garage role may call both). Emails are stored lowercase and only in `setup.contributors`; the pipeline role can read `privacy_ready_at` but not the email. `setup.delete_contributor(id)` removes a contributor and their whole setup history (owner only, not contributor 1); their ride files are deleted from storage separately.
 
+Onboarding and offboarding, step by step: `docs/contributors.md`.
+
 `python -m pipeline.setup --help` lists every command (`add`, `mount-tire`, `remove-sensor`, `firmware`, `suspension`, `load`, ...).
 
 ### Garage page
