@@ -42,6 +42,9 @@ class MemoryBucket:
         self.puts.append(key)
         self.data[key] = data
 
+    def delete(self, key: str) -> None:
+        self.data.pop(key, None)
+
     def download(self, key: str, path: Path) -> bool:
         if key not in self.data:
             return False

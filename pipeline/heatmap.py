@@ -34,6 +34,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from pipeline import contrib
 from pipeline.network import EARTH_RADIUS_M, Network, polyline_lengths, step_m
 from pipeline.ride_setup import read_ride_setup
 from pipeline.roughness_model import (
@@ -501,10 +502,13 @@ def is_private(rules: PrivacyRules, line: Sequence[Sequence[float]]) -> bool:
     )
 
 
-def ride_contributor(setup: dict[str, Any] | None) -> int:
+def ride_contributor(run_directory: Path, setup: dict[str, Any] | None) -> int:
     """Whose ride it is: from ride_setup.json, else (no database, or written before contributors)
-    the owner's."""
-    return int((setup or {}).get("contributor_id") or OWNER_CONTRIBUTOR)
+    from the activity ID (``c<n>-…`` is contributor n's, anything else the owner's)."""
+    if setup and setup.get("contributor_id"):
+        return int(setup["contributor_id"])
+    activity_id = run_activity_id(run_directory)
+    return contrib.contributor_of(activity_id) if activity_id else OWNER_CONTRIBUTOR
 
 
 def check_privacy_coverage(rules: PrivacyRules, setups: dict[Path, dict[str, Any] | None]) -> None:
@@ -513,7 +517,7 @@ def check_privacy_coverage(rules: PrivacyRules, setups: dict[Path, dict[str, Any
     The database holds a contributor's rides until their privacy areas are marked ready; this
     catches the rules file (or the cluster Secret made from it) lagging behind that mark.
     """
-    missing = sorted({ride_contributor(s) for s in setups.values()} - rules.contributors)
+    missing = sorted({ride_contributor(run, s) for run, s in setups.items()} - rules.contributors)
     if missing:
         raise ValueError(
             "the privacy rules have no area or zone for contributor(s) "
@@ -785,14 +789,21 @@ def ride_passes(
 ) -> tuple[list[dict[str, Any]], dict[Path, dict[str, Any] | None], list[str]]:
     """The passes the model is fitted from, each run's ride setup, and the rides held back.
 
-    Rides held by pipeline.ride_setup (no sensor installed, or the bike disagrees with the
-    installation) stay off the map until the setup history is fixed. Rides with no
-    ride_setup.json (no database configured) are used, with their setup unknown. The returned
-    setups cover only the runs used.
+    Rides held by pipeline.ride_setup (no sensor installed, the bike disagrees with the
+    installation, or the contributor's privacy areas are not marked ready) stay off the map until
+    that is fixed. Owner rides with no ride_setup.json (no database configured) are used, with
+    their setup unknown; a contributor's ride without one is held, since nothing has checked that
+    their privacy areas are ready. The returned setups cover only the runs used.
     """
     setups = {run: read_ride_setup(run) for run in run_directories}
-    held = sorted(s["activity_id"] for s in setups.values() if s and s["status"] == "held")
-    used = {run: s for run, s in setups.items() if not (s and s["status"] == "held")}
+
+    def is_held(run: Path, setup: dict[str, Any] | None) -> bool:
+        if setup is None:
+            return ride_contributor(run, None) != OWNER_CONTRIBUTOR
+        return setup["status"] == "held"
+
+    held = sorted((s["activity_id"] if s else run_activity_id(run) or run.name) for run, s in setups.items() if is_held(run, s))
+    used = {run: s for run, s in setups.items() if not is_held(run, s)}
     ratios = {run: motion_ratio(s) for run, s in used.items()}
     return load_passes(list(used), network_version, band, ratios), used, held
 

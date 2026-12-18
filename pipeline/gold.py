@@ -4,9 +4,10 @@
     python -m pipeline.gold                         # on a computer: under pipeline/output/
     python -m pipeline.gold --derived --publish     # the cluster: keep gold in randosense-derived, publish
 
-1. Each ride's current run: the run directory whose FIT file is the ride's newest in bronze (a
-   ride Garmin re-served keeps its old run directory, which must not count twice). With
-   ``--derived``, silver is pulled from the bucket first.
+1. Each ride's current run: the run directory whose FIT file is the ride's newest in bronze, or
+   in the contributor bucket for contributors' rides (a ride Garmin re-served, or a contributor
+   uploaded again, keeps its old run directory, which must not count twice; a contributor's ride
+   deleted from the bucket drops out). With ``--derived``, silver is pulled from the bucket first.
 2. A fingerprint of everything the maps are built from: each current run's segment passes, setup
    and clipped-impact records, the network version, the model and page code, and the privacy
    rules. If gold was already built from exactly these, nothing is rebuilt (``--force`` to
@@ -35,7 +36,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from pipeline import bronze, derived, heatmap, model_page, publish, roughness_model
+from pipeline import bronze, contrib, derived, heatmap, model_page, publish, roughness_model
 from pipeline.ingest import find_network
 from pipeline.r2 import Bucket, R2Error
 
@@ -83,8 +84,11 @@ def build(
     web_bucket: Any | None = None,
     force: bool = False,
     log: Callable[[str], None] = print,
+    contrib_bucket: Any | None = None,
 ) -> dict[str, Any]:
     newest = {aid: bronze.parse_fit_key(item["key"])[1] for aid, item in bronze.newest_files(bronze_bucket).items()}
+    if contrib_bucket is not None:
+        newest.update(contrib.newest_hashes(contrib_bucket, log))
     if derived_bucket is not None:
         log(f"silver: {derived.pull_silver(derived_bucket, output_root)} files pulled")
         versions = derived.network_versions(derived_bucket)
@@ -151,6 +155,7 @@ def main(argv: Iterable[str] | None = None) -> int:
             args.privacy,
             Bucket.from_environment(publish.DEFAULT_BUCKET, publish.DEFAULT_R2_ENV) if args.publish else None,
             force=args.force,
+            contrib_bucket=Bucket.from_environment(contrib.DEFAULT_BUCKET, contrib.DEFAULT_R2_ENV),
         )
     except (OSError, ValueError, R2Error) as error:
         parser.error(str(error).strip())

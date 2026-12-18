@@ -104,8 +104,7 @@ class RideSetupTests(DatabaseTestCase):
 
     def test_new_contributors_rides_are_held_until_their_privacy_areas_are_ready(self) -> None:
         friend = self.one("SELECT setup.add_contributor('friend@example.com')")
-        self.sql("SELECT set_config('randosense.contributor', %s, false)", str(friend))
-        run = make_run(self.root, "friend-ride", "2026-12-21T15:00:00Z")
+        run = make_run(self.root, f"c{friend}-20261221T150000Z", "2026-12-21T15:00:00Z")
         # Held before anything else is looked at: no sensor or bike is needed yet.
         result = resolve_ride(self.conn, run)
         self.assertEqual((result["status"], result["contributor_id"]), ("held", friend))
@@ -113,6 +112,7 @@ class RideSetupTests(DatabaseTestCase):
         self.assertIsNone(result["sensor"])
         self.assertIsNone(result["setup"])
 
+        self.sql("SELECT set_config('randosense.contributor', %s, false)", str(friend))
         self.sql("INSERT INTO setup.sensors (name) VALUES ('xiao-2')")
         self.sql("SELECT setup.add_bike('dumont')")
         self.sql(
@@ -122,3 +122,21 @@ class RideSetupTests(DatabaseTestCase):
         self.sql("SELECT setup.set_privacy_ready(%s)", friend)
         result = resolve_ride(self.conn, run)
         self.assertEqual((result["status"], result["sensor"], result["bike"]), ("resolved", "xiao-2", "dumont"))
+
+    def test_each_ride_is_resolved_as_its_own_contributor(self) -> None:
+        friend = self.one("SELECT setup.add_contributor('friend@example.com')")
+        self.sql("SELECT setup.set_privacy_ready(%s)", friend)
+        with self.conn.transaction():
+            self.sql("SELECT set_config('randosense.contributor', %s, true)", str(friend))
+            self.sql("INSERT INTO setup.sensors (name) VALUES ('xiao-2')")
+            self.sql("SELECT setup.add_bike('dumont')")
+            self.sql(
+                "SELECT setup.install_sensor('xiao-2', 'dumont', 'seat stay', 'zip tie', 'rear', 120,"
+                " 'wheel_side', at_time => %s)", ts("2026-12-20T00:00:00"))
+        theirs = make_run(self.root, f"c{friend}-20261221T150000Z", "2026-12-21T15:00:00Z")
+        mine = make_run(self.root, "ride1", "2026-12-11T20:56:22Z")
+        for _ in range(2):  # the session switches back and forth
+            friend_ride, owner_ride = resolve_ride(self.conn, theirs), resolve_ride(self.conn, mine)
+            self.assertEqual((friend_ride["contributor_id"], friend_ride["sensor"], friend_ride["bike"]),
+                             (friend, "xiao-2", "dumont"))
+            self.assertEqual((owner_ride["contributor_id"], owner_ride["sensor"]), (1, "xiao-1"))

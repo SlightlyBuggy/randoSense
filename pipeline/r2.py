@@ -174,6 +174,10 @@ class Bucket:
     def put(self, key: str, data: bytes, content_type: str = "application/octet-stream") -> None:
         self._request("PUT", key, data=data, headers={"Content-Type": content_type})
 
+    def delete(self, key: str) -> None:
+        """Delete the object (no error if it does not exist)."""
+        self._request("DELETE", key)
+
     def list(self, prefix: str = "") -> list[str]:
         return [o["key"] for o in self.objects(prefix)]
 

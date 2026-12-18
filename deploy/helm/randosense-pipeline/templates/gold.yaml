@@ -44,6 +44,7 @@ spec:
                   value: /work
                 {{- include "randosense-pipeline.r2Env" (list "RANDOSENSE_BRONZE" .Values.readerSecretName) | nindent 16 }}
                 {{- include "randosense-pipeline.r2Env" (list "RANDOSENSE_DERIVED" .Values.derivedSecretName) | nindent 16 }}
+                {{- include "randosense-pipeline.r2Env" (list "RANDOSENSE_CONTRIB" .Values.contribSecretName) | nindent 16 }}
                 {{- include "randosense-pipeline.r2Env" (list "RANDOSENSE_WEB" .Values.gold.webSecretName) | nindent 16 }}
               securityContext:
                 {{- include "randosense-pipeline.securityContext" . | nindent 16 }}

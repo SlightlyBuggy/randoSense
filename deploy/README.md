@@ -163,3 +163,6 @@ The garmin-sync job's details: It has its own service account, whose Role allows
    - The privacy rules: `kubectl create secret generic randosense-privacy -n default --from-file=privacy.json="$HOME/.config/randosense/privacy.json"` (replace the Secret whenever the file changes; never print it).
    - An R2 token with Object Read & Write on `randosense-web` only, in `~/.config/randosense/r2-web.env` (also used by `pipeline.publish` locally); create `randosense-web-r2` from it like the others.
    - Check: `make -C pipeline run-job JOB=gold` and read its log.
+8. For contributors' rides (`update` and `gold` read them):
+   - Bucket `randosense-contrib`, private (no public r2.dev access) and with **no** bucket lock, so a contributor's rides can be deleted (`pipeline/README.md`, "Contributor rides").
+   - Two R2 tokens: an admin token (Object Read & Write on `randosense-contrib` only) in `~/.config/randosense/r2-contrib.env`, for local pulls and `pipeline.contrib forget`, kept on the computer; and a reader (Object Read only on `randosense-contrib` only) for the cluster. Create `randosense-contrib-reader-r2` from the reader the same way as `randosense-bronze-r2` above, before deploying a chart that reads it.

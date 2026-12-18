@@ -87,6 +87,18 @@ python -m pipeline.derived pull-silver       # copy the cluster's silver into pi
 
 Silver is byte-identical locally and in the cluster (checked file by file, Dec 15). Log-scale values in `segment_passes.csv` are rounded to 9 decimals so the last-bit differences between macOS's and Linux's math libraries never reach the files.
 
+## Contributor rides: `randosense-contrib`
+
+Contributors' uploads live in their own private bucket, `randosense-contrib`, under `fit/<contributor id>/<ride id>/<sha256>.fit`, unchanged (the upload page writes them). It has no bucket lock, unlike bronze, so a contributor's rides can be deleted when they leave; the owner's rides never go there. A contributor ride's activity ID is `c<contributor id>-<ride id>` (`c2-20261221T150000Z`), so its run directory is `c2-20261221T150000Z-<content hash>` and no two riders' rides can share one; the owner's rides keep Garmin's numeric IDs, and their silver is unchanged. `pipeline.contrib.contributor_of` reads the contributor back from an activity ID, and `ride_setup` resolves each ride as that contributor (`randosense.contributor`), so it sees only their sensors and bikes.
+
+```sh
+python -m pipeline.contrib pull              # mirror the bucket into pipeline/output/contrib/ (removes rides it no longer has)
+python -m pipeline.contrib forget 2          # offboarding: list everything stored for contributor 2's rides
+python -m pipeline.contrib forget 2 --yes    # delete their uploads, their silver in randosense-derived, and local copies
+```
+
+`update` pulls the contributor bucket next to bronze and ingests both; `gold` keeps only runs of files still in their bucket, so a deleted ride leaves the maps on the next build even before its silver is gone. A contributor's ride is held until their privacy areas are marked ready, and without a database (no `ride_setup.json`) it is always held. After `forget`, remove the contributor with `setup.delete_contributor(id)`, take their area out of the privacy rules (and the cluster Secret), and take their email off the Access allowlist. Locally the bucket is read with `~/.config/randosense/r2-contrib.env` (Object Read & Write on `randosense-contrib` only, which `forget` needs); the cluster has a read-only token.
+
 ## Ingest (all steps)
 
 `pipeline/ingest.py` runs silver → map matching → segment passes → ride setup for one or more FIT files, skipping steps whose recorded inputs still match (content hash, Valhalla tileset, network version, matched-records hash). The ride-setup step runs when a database is configured (`$RANDOSENSE_DATABASE_URL`, see Database) and is skipped otherwise. With Valhalla running and one network built:

@@ -8,8 +8,9 @@ Reads the ride's start time from ``silver_records.csv`` in a run directory and w
   model: its contributor's privacy areas are not marked ready yet, the sensor was not installed at
   the start, or the bike given disagrees with where the sensor was installed. Held rides come back
   once that is fixed, since every ingest resolves the setup again.
-- ``contributor_id``: whose ride it is, the session's acting contributor (contributor 1, the
-  owner, unless the session sets ``randosense.contributor``).
+- ``contributor_id``: whose ride it is, read from the activity ID (``c<n>-…`` for contributor
+  n's uploads, contributor 1, the owner, otherwise; ``pipeline.contrib``). The session acts as
+  that contributor (``randosense.contributor``), so only their sensors and bikes are seen.
 - ``bike`` / ``sensor`` and where each came from (``bike_source``, ``sensor_source``).
 - ``setup``: ``setup.resolve_setup(bike, start)``, and ``setup_fingerprint``, its SHA-256, so
   rides on identical setups share a fingerprint and an edit to the history shows up as a
@@ -35,6 +36,7 @@ from typing import Any
 
 import psycopg
 
+from pipeline import contrib
 from pipeline.db import connect
 from pipeline.process_activity import parse_utc_timestamp
 
@@ -85,6 +87,10 @@ def resolve_ride(
 ) -> dict[str, Any]:
     manifest = json.loads((run_directory / "manifest.json").read_text(encoding="utf-8"))
     start = ride_start(run_directory)
+    # Act as the ride's contributor (c<n>-… activity IDs; the owner otherwise), so row-level
+    # security shows only their sensors, bikes and history.
+    conn.execute("SELECT set_config('randosense.contributor', %s, false)",
+                 (str(contrib.contributor_of(manifest["activity_id"])),))
     contributor, privacy_ready = contributor_status(conn)
     result: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,

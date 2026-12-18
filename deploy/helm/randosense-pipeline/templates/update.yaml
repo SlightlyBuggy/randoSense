@@ -39,6 +39,7 @@ spec:
                   value: "http://{{ include "randosense-pipeline.fullname" . }}-valhalla:8002"
                 {{- include "randosense-pipeline.r2Env" (list "RANDOSENSE_BRONZE" .Values.readerSecretName) | nindent 16 }}
                 {{- include "randosense-pipeline.r2Env" (list "RANDOSENSE_DERIVED" .Values.derivedSecretName) | nindent 16 }}
+                {{- include "randosense-pipeline.r2Env" (list "RANDOSENSE_CONTRIB" .Values.contribSecretName) | nindent 16 }}
                 - name: PGHOST
                   value: {{ .Values.update.database.host | quote }}
                 - name: PGDATABASE
