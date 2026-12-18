@@ -7,7 +7,7 @@ next to the map as ``model.html``.
 
 It reads the same passes the map is fitted from (``pipeline.heatmap.ride_passes``) and shows:
 
-- the data gathered: rides that contributed, miles ridden with sensor readings (from each ride's
+- the data gathered: riders (a count) and rides that contributed, miles ridden with sensor readings (from each ride's
   ``silver_records.csv``), and miles of road on the map (each segment once, both directions);
 - the fitted coefficients, b (speed) and c (temperature), each with the range it moves over when
   any one ride is left out of the fit, which says more about how settled it is than a standard
@@ -34,7 +34,7 @@ from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
-from pipeline.heatmap import DEFAULT_BAND, ride_passes, run_activity_id
+from pipeline.heatmap import DEFAULT_BAND, ride_contributor, ride_passes, run_activity_id
 from pipeline.roughness_model import (
     MIN_TEMPERATURE_ACTIVITIES,
     MIN_TEMPERATURE_SPAN_C,
@@ -180,12 +180,15 @@ def sensor_distance_m(run_directory: Path) -> float:
     return total
 
 
-def data_gathered(passes: Sequence[dict[str, Any]], run_directories: Iterable[Path]) -> dict[str, Any]:
-    """Rides that put passes on the map, miles ridden with readings, and miles of road mapped."""
+def data_gathered(passes: Sequence[dict[str, Any]], setups: dict[Path, dict[str, Any] | None]) -> dict[str, Any]:
+    """Riders and rides that put passes on the map, miles ridden with readings, and miles of road
+    mapped. Riders is a count only: the page never names or numbers them."""
     contributing = {p["activity_id"] for p in passes}
-    ridden = sum(sensor_distance_m(run) for run in run_directories if run_activity_id(run) in contributing)
+    runs = [run for run in setups if run_activity_id(run) in contributing]
+    ridden = sum(sensor_distance_m(run) for run in runs)
     lengths = {(p["stroke_id"], p["segment_index"]): p.get("segment_length_m") or 0.0 for p in passes}
-    return {"rides": len(contributing), "ridden_miles": round(ridden / METERS_PER_MILE, 1),
+    return {"riders": len({ride_contributor(run, setups[run]) for run in runs}),
+            "rides": len(contributing), "ridden_miles": round(ridden / METERS_PER_MILE, 1),
             "mapped_miles": round(sum(lengths.values()) / METERS_PER_MILE, 1)}
 
 
@@ -422,6 +425,7 @@ def render_page(data: dict[str, Any]) -> str:
   th, td {{ text-align: left; padding: 2px 16px 2px 0; border-bottom: 1px solid var(--grid); font-size: 0.85rem; }}
   body.embed main {{ padding: 16px; }}
   body.embed .full {{ display: none; }}
+  .tiles.stats {{ grid-template-columns: repeat(4, 1fr); }}
   .stats .tile {{ display: flex; flex-direction: column; }}
   .stats .tile .value {{ order: -1; margin: 0 0 2px; }}
   h2.group {{ font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin: 20px 0 8px; }}
@@ -430,7 +434,7 @@ def render_page(data: dict[str, Any]) -> str:
   body.embed .tiles {{ margin-bottom: 0; }}
   @media (max-width: 600px) {{
     .tiles {{ grid-template-columns: 1fr; gap: 8px; }} .tile {{ padding: 10px 12px; }}
-    .tiles.stats {{ grid-template-columns: repeat(3, minmax(0, 1fr)); }}
+    .tiles.stats {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
     .stats .tile {{ padding: 8px; overflow-wrap: anywhere; }}
     .stats .tile .value {{ font-size: 1.15rem; }}
   }}
@@ -445,6 +449,8 @@ def render_page(data: dict[str, Any]) -> str:
   </div>
   <h2 class="group">Data gathered</h2>
   <div class="tiles stats">
+    <div class="tile"><div class="label">Riders</div><div class="value">{gathered['riders']:,}</div>
+      <div class="note">contributing rides</div></div>
     <div class="tile"><div class="label">Rides</div><div class="value">{gathered['rides']:,}</div>
       <div class="note">with sensor data</div></div>
     <div class="tile"><div class="label">Miles ridden</div><div class="value">{gathered['ridden_miles']:,.1f}</div>

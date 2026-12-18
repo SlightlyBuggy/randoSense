@@ -69,6 +69,9 @@ gold:
   # Secret with keys endpoint, access_key_id, secret_access_key: an R2 token with object read and
   # write on randosense-web only.
   webSecretName: randosense-web-r2
+  # An R2 token with object read and write on randosense-contrib only (the contributor page's):
+  # gold reads which uploads are current and writes each contributor's own map (maps/<id>/).
+  contribSecretName: randosense-contrib-upload-r2
   resources:
     limits: {cpu: 500m, memory: 512Mi}
     requests: {cpu: 20m, memory: 128Mi}

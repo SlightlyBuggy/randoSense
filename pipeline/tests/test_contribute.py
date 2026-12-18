@@ -246,6 +246,24 @@ class PageTests(unittest.TestCase):
         self.assertEqual(self.upload(("ride.fit", tiny_fit()), email="owner@example.com").status_code, 400)
         self.assertEqual(self.bucket.data, {})
 
+    def test_map_tab_serves_only_your_own_map_sandboxed(self) -> None:
+        self.assertIn("No map yet", self.client.get(f"{BASE}/map/", headers=self.as_user()).text)
+        self.assertEqual(self.client.get(f"{BASE}/map/frame", headers=self.as_user()).status_code, 404)
+        self.bucket.data[contrib.map_key(2)] = b"<html>friend's map</html>"
+        self.bucket.data[contrib.map_key(3)] = b"<html>someone else's map</html>"
+        page = self.client.get(f"{BASE}/map/", headers=self.as_user())
+        self.assertIn(f'src="{BASE}/map/frame"', page.text)
+        self.assertIn('sandbox="allow-scripts"', page.text)
+        self.assertIn("frame-src 'self'", page.headers["content-security-policy"])
+        frame = self.client.get(f"{BASE}/map/frame", headers=self.as_user())
+        self.assertEqual(frame.text, "<html>friend's map</html>")
+        self.assertTrue(frame.headers["content-security-policy"].startswith("sandbox allow-scripts;"))
+        self.assertIn("frame-ancestors 'self'", frame.headers["content-security-policy"])
+        self.assertEqual(frame.headers["x-frame-options"], "SAMEORIGIN")
+        owner = self.client.get(f"{BASE}/map/frame", headers=self.as_user("owner@example.com"))
+        self.assertEqual(owner.status_code, 404)  # the owner's maps are the private ones in gold
+        self.assertEqual(self.client.get(f"{BASE}/map/frame").status_code, 403)
+
     def test_refuses_to_start_without_verification(self) -> None:
         with self.assertRaises(ValueError):
             create_app(Settings(), None, lambda: None, self.bucket)

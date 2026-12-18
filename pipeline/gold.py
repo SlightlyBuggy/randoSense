@@ -20,6 +20,14 @@
 5. With ``--publish``: ``pipeline.publish`` the public pages (only those whose content changed). The
    manifest is pushed after publishing, so a failed publish is retried on the next run.
 
+With more than one rider, the private map links to one private map per rider
+(``<output>/gold/contributors/c<id>.html``), and each contributor other than the owner gets their
+own map of their rides, built like the public page (every privacy area removed, aggregates only):
+``<output>/contributor-maps/<id>/index.html``. Each per-rider map keeps the speed and
+temperature fit from everyone's rides. With ``--contributor-maps`` (the cluster) those own maps
+go to the contributor bucket as ``maps/<id>/index.html``, where the contributor page serves them;
+maps of contributors with no rides left are deleted there.
+
 Only one side should publish at a time: pause the cluster's job (``make -C pipeline pause-map``)
 before publishing by hand.
 """
@@ -85,7 +93,10 @@ def build(
     force: bool = False,
     log: Callable[[str], None] = print,
     contrib_bucket: Any | None = None,
+    contributor_maps: bool = False,
 ) -> dict[str, Any]:
+    if contributor_maps and contrib_bucket is None:
+        raise ValueError("contributor maps need the contributor bucket")
     newest = {aid: bronze.parse_fit_key(item["key"])[1] for aid, item in bronze.newest_files(bronze_bucket).items()}
     if contrib_bucket is not None:
         newest.update(contrib.newest_hashes(contrib_bucket, log))
@@ -99,6 +110,8 @@ def build(
         version = find_network(output_root / "network").parent.name
     runs = current_runs(output_root, newest)
     built = fingerprint(runs, version, privacy_path)
+    built["inputs"]["contributor_maps"] = contributor_maps
+    built["fingerprint"] = sha256_bytes(json.dumps(built["inputs"], sort_keys=True).encode())
     gold_dir = output_root / "gold"
     if derived_bucket is not None:
         previous = derived_bucket.get(GOLD + MANIFEST)
@@ -111,9 +124,26 @@ def build(
     network_path = (derived.pull_network(derived_bucket, output_root, version) if derived_bucket is not None
                     else find_network(output_root / "network"))
     private = heatmap.build_map(network_path, runs, gold_dir / PRIVATE_MAP)
+    privacy = heatmap.load_privacy_rules(privacy_path)
     public_page = output_root / "public" / "index.html"
-    public = heatmap.build_map(network_path, runs, public_page, privacy=heatmap.load_privacy_rules(privacy_path))
-    log(f"gold: {private['segment_count']} segments from {len(runs)} rides; public page "
+    public = heatmap.build_map(network_path, runs, public_page, privacy=privacy)
+    riders = private["riders"]
+    rider_maps: list[tuple[Path, str]] = []
+    own_maps: dict[int, Path] = {}
+    if len(riders) > 1:
+        links = []
+        for rider in riders:
+            path = gold_dir / "contributors" / f"c{rider}.html"
+            heatmap.build_map(network_path, runs, path, contributor=rider, title=f"Rider {rider}")
+            rider_maps.append((path, f"{GOLD}contributors/{path.name}"))
+            links.append((f"rider {rider}", f"contributors/{path.name}"))
+        private = heatmap.build_map(network_path, runs, gold_dir / PRIVATE_MAP, links=links)
+    for rider in riders:
+        if rider != contrib.OWNER:
+            own_maps[rider] = output_root / "contributor-maps" / str(rider) / "index.html"
+            heatmap.build_map(network_path, runs, own_maps[rider], privacy=privacy, contributor=rider,
+                              title="Your rides")
+    log(f"gold: {private['segment_count']} segments from {len(runs)} rides by {len(riders)} rider(s); public page "
         f"{public['segment_count']} segments ({public['withheld_segment_count']} withheld for privacy)")
     model_path = public_page.parent / model_page.PAGE_NAME
     model = model_page.build_model_page(runs, version, model_path)
@@ -126,7 +156,10 @@ def build(
     if derived_bucket is not None:
         derived.push_files(derived_bucket, [(gold_dir / PRIVATE_MAP, GOLD + PRIVATE_MAP),
                                             (public_page, GOLD + "public/index.html"),
-                                            (model_path, GOLD + "public/" + model_page.PAGE_NAME)], log)
+                                            (model_path, GOLD + "public/" + model_page.PAGE_NAME),
+                                            *rider_maps], log)
+    if contributor_maps:
+        push_contributor_maps(contrib_bucket, own_maps, log)
     if web_bucket is not None:
         published = publish.publish(web_bucket, public_page.parent, log)
         log(f"published {published} file(s)" if published else "public page already published")
@@ -135,6 +168,24 @@ def build(
     if derived_bucket is not None:
         derived_bucket.put(GOLD + MANIFEST, (gold_dir / MANIFEST).read_bytes(), "application/json")
     return {"built": True, "rides": len(runs), **manifest["private"]}
+
+
+def push_contributor_maps(bucket: Any, maps: dict[int, Path], log: Callable[[str], None] = print) -> int:
+    """Each contributor's own map into the contributor bucket (only those that changed), and
+    delete maps of contributors who no longer have rides. Returns how many were uploaded."""
+    remote = {o["key"]: o["etag"] for o in bucket.objects(contrib.MAP_PREFIX)}
+    pushed = 0
+    for rider, path in sorted(maps.items()):
+        key = contrib.map_key(rider)
+        if remote.get(key) != derived.md5_file(path):
+            bucket.put(key, path.read_bytes(), "text/html; charset=utf-8")
+            pushed += 1
+            log(f"contributor map for {rider} updated")
+    keep = {contrib.map_key(rider) for rider in maps}
+    for key in sorted(set(remote) - keep):
+        bucket.delete(key)
+        log(f"deleted {key}: no rides left")
+    return pushed
 
 
 def main(argv: Iterable[str] | None = None) -> int:
@@ -146,6 +197,8 @@ def main(argv: Iterable[str] | None = None) -> int:
     parser.add_argument("--privacy", type=Path,
                         default=Path(os.environ.get("RANDOSENSE_PRIVACY", heatmap.DEFAULT_PRIVACY_PATH)))
     parser.add_argument("--force", action="store_true", help="rebuild even if the inputs are unchanged")
+    parser.add_argument("--contributor-maps", action="store_true",
+                        help=f"put each contributor's own map in {contrib.DEFAULT_BUCKET} for the contributor page")
     args = parser.parse_args(argv)
     try:
         result = build(
@@ -156,6 +209,7 @@ def main(argv: Iterable[str] | None = None) -> int:
             Bucket.from_environment(publish.DEFAULT_BUCKET, publish.DEFAULT_R2_ENV) if args.publish else None,
             force=args.force,
             contrib_bucket=Bucket.from_environment(contrib.DEFAULT_BUCKET, contrib.DEFAULT_R2_ENV),
+            contributor_maps=args.contributor_maps,
         )
     except (OSError, ValueError, R2Error) as error:
         parser.error(str(error).strip())

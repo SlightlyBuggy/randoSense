@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>randoSense: your map</title>
+{% include "_style.html" %}
+<style>
+  main.wide { max-width: none; height: 100vh; display: flex; flex-direction: column; padding-bottom: 0; }
+  iframe { flex: 1; width: 100%; border: 1px solid var(--line); border-radius: 12px 12px 0 0; }
+</style>
+</head>
+<body>
+<main{% if has_map %} class="wide"{% endif %}>
+<h1>randoSense: your map</h1>
+<nav><a href="{{ base }}/">Rides</a><a href="{{ base }}/map/" class="here">Map</a><a href="{{ base }}/setup/">Bike setup</a></nav>
+{% if has_map %}
+<iframe src="{{ base }}/map/frame" title="Your rides' road roughness" sandbox="allow-scripts"></iframe>
+{% else %}
+<section>
+  <h2>No map yet</h2>
+  <p>Your map appears here once a ride of yours has been processed: usually within an hour of uploading,
+    after your bike setup is entered and your sensor is installed.</p>
+  <p class="muted">It shows road roughness from your rides only. Every privacy area, yours and other riders', is left off it.</p>
+</section>
+{% endif %}
+</main>
+</body>
+</html>

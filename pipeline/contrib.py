@@ -4,6 +4,8 @@
 Layout (filled by the contributor upload page):
 
     fit/<contributor id>/<ride id>/<sha256>.fit     the uploaded FIT file, unchanged
+    maps/<contributor id>/index.html                their own map, privacy areas removed
+                                                    (``pipeline.gold --contributor-maps``)
 
 Unlike ``randosense-bronze`` the bucket has no lock, so a contributor's rides can be deleted when
 they leave. Contributor 1 (the owner) never has files here: the owner's rides come from Garmin
@@ -42,6 +44,7 @@ DEFAULT_BUCKET = "randosense-contrib"
 DEFAULT_R2_ENV = Path("~/.config/randosense/r2-contrib.env")
 DEFAULT_DESTINATION = Path("pipeline/output/contrib")
 FIT_PREFIX = "fit/"
+MAP_PREFIX = "maps/"
 OWNER = 1
 RIDE_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._]*")
 ACTIVITY_ID_PATTERN = re.compile(r"c([1-9][0-9]*)-([A-Za-z0-9][A-Za-z0-9._]*)")
@@ -54,6 +57,10 @@ def fit_key(contributor: int, ride_id: str, sha256: str) -> str:
     if not RIDE_ID_PATTERN.fullmatch(ride_id):
         raise ValueError(f"ride ID {ride_id!r} may contain only letters, digits, dot and underscore")
     return f"{FIT_PREFIX}{contributor}/{ride_id}/{sha256}.fit"
+
+
+def map_key(contributor: int) -> str:
+    return f"{MAP_PREFIX}{contributor}/index.html"
 
 
 def parse_fit_key(key: str) -> tuple[int, str, str] | None:
@@ -177,6 +184,7 @@ def forget(
     from pipeline import derived
 
     uploads = [o["key"] for o in contrib_bucket.objects(f"{FIT_PREFIX}{contributor}/")]
+    uploads += [o["key"] for o in contrib_bucket.objects(f"{MAP_PREFIX}{contributor}/")]
     silver = [o["key"] for o in derived_bucket.objects(f"{derived.SILVER}c{contributor}-")]
     local_fits = sorted((output_root / "contrib").glob(f"c{contributor}-*.fit"))
     local_runs = [output_root / name for name in contributor_runs(
@@ -184,7 +192,7 @@ def forget(
     counts = {"uploads": len(uploads), "silver_objects": len(silver),
               "local_files": len(local_fits), "local_runs": len(local_runs)}
     verb = "deleting" if delete else "would delete"
-    log(f"{verb}: {counts['uploads']} uploaded file(s) in {getattr(contrib_bucket, 'bucket', 'contrib')}, "
+    log(f"{verb}: {counts['uploads']} uploaded file(s) and map(s) in {getattr(contrib_bucket, 'bucket', 'contrib')}, "
         f"{counts['silver_objects']} silver object(s) in {getattr(derived_bucket, 'bucket', 'derived')}, "
         f"{counts['local_files']} local file(s) and {counts['local_runs']} local run(s) under {output_root}")
     if not delete:

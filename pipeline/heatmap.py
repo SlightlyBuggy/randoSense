@@ -16,6 +16,10 @@ privacy area or zone (from a private file outside the repo) are left out before 
 and segments keep only their geometry, name, and normalized roughness; no timestamps, speeds,
 pass counts, activities, or impact markers. Every area and zone applies to every rider, and the
 page is refused if a contributor whose rides it shows has no area or zone of their own.
+
+``contributor`` limits a map to one rider's rides while keeping the speed and temperature fit
+from everyone's (``pipeline.gold`` builds one per contributor: a private one for the owner, and,
+public-style, each contributor's own map of their rides).
 """
 
 from __future__ import annotations
@@ -602,7 +606,7 @@ PAGE = """<!DOCTYPE html>
 <aside id="panel">
   <div id="panel-head">
     <h1><button id="panel-toggle" type="button" aria-expanded="true" aria-controls="panel-body">
-      <span>Road roughness</span>
+      <span>__HEADING__</span>
       <svg class="chevron" viewBox="0 0 20 20" aria-hidden="true"><path d="M5 12.5l5-5 5 5" fill="none"
         stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
     </button></h1>
@@ -618,6 +622,7 @@ PAGE = """<!DOCTYPE html>
       stroke="#888" stroke-width="4" stroke-dasharray="4 7" stroke-linecap="round"/></svg>partly ridden segment</div>
     <label id="impact-toggle"><input type="checkbox" checked> <span class="impact-dot"></span>
     IMU clipped at ±16 g (<span id="impact-count"></span>)</label>
+    __LINKS__
     <h2>Roughest segments</h2>
     <ol id="roughest"></ol>
   </div>
@@ -734,6 +739,8 @@ def render_page(
     band: str = DEFAULT_BAND,
     public: bool = False,
     uncorrected_count: int = 0,
+    title: str = "Road roughness",
+    links: Sequence[tuple[str, str]] = (),
 ) -> str:
     reference = f"the axle at {REFERENCE_SPEED_M_S * 3.6:.0f} km/h (15 mph)"
     if fit.method == "none":
@@ -776,7 +783,11 @@ def render_page(
     }
     payload = json.dumps(data, separators=(",", ":")).replace("</", "<\\/")
     return (
-        PAGE.replace("__TITLE__", "Road roughness")
+        PAGE.replace("__TITLE__", html.escape(title))
+        .replace("__HEADING__", html.escape(title))
+        .replace("__LINKS__", "" if public or not links else
+                 '<p class="sub">' + " · ".join(f'<a href="{html.escape(href)}">{html.escape(label)}</a>'
+                                               for label, href in links) + "</p>")
         .replace("__MEASURE__", html.escape(BANDS[band][1]))
         .replace("__REF__", html.escape(reference))
         .replace("__SUMMARY__", html.escape(summary))
@@ -814,8 +825,12 @@ def build_map(
     output: Path,
     band: str = DEFAULT_BAND,
     privacy: PrivacyRules | None = None,
+    contributor: int | None = None,
+    title: str = "Road roughness",
+    links: Sequence[tuple[str, str]] = (),
 ) -> dict[str, Any]:
-    """Write the map. With privacy rules it is the public page (see the module docstring)."""
+    """Write the map. With privacy rules it is the public page (see the module docstring); with
+    ``contributor``, only that rider's rides (the fit still comes from everyone's)."""
     public = privacy is not None
     if public and not privacy:
         raise ValueError("a public map needs at least one privacy area or zone")
@@ -839,8 +854,13 @@ def build_map(
     unknown_setup = sum(
         1 for run in run_directories if setups[run] is None and run_activity_id(run) in contributing
     )
-    uncorrected = sorted({p["activity_id"] for p in passes if p["motion_ratio"] is None})
     fit = fit_conditions(passes)
+    rider_of = {run_activity_id(run) or run.name: ride_contributor(run, s) for run, s in setups.items()}
+    riders = sorted({rider_of.get(p["activity_id"], OWNER_CONTRIBUTOR) for p in passes})
+    if contributor is not None:
+        passes = [p for p in passes if rider_of.get(p["activity_id"]) == contributor]
+        run_directories = [run for run in run_directories if rider_of.get(run_activity_id(run) or run.name) == contributor]
+    uncorrected = sorted({p["activity_id"] for p in passes if p["motion_ratio"] is None})
     strokes = load_strokes(network_path, (p["stroke_id"] for p in passes))
     segments = build_segments(passes, fit, strokes)
     activity_ids = sorted({p["activity_id"] for p in passes})
@@ -851,7 +871,7 @@ def build_map(
     else:
         impacts = load_impacts(run_directories)
     output.parent.mkdir(parents=True, exist_ok=True)
-    page = render_page(segments, fit, activity_ids, impacts, band, public, len(uncorrected))
+    page = render_page(segments, fit, activity_ids, impacts, band, public, len(uncorrected), title, links)
     output.write_text(page, encoding="utf-8")
     return {
         "public": public,
@@ -869,6 +889,7 @@ def build_map(
         "speed_fit": fit.method,
         "temperature_coef": fit.temperature_coef,
         "impact_count": len(impacts),
+        "riders": riders,
     }
 
 

@@ -134,7 +134,7 @@ The page where contributors upload rides (`pipeline/README.md`, "Contributor pag
      --from-literal=team_domain=<team>.cloudflareaccess.com --from-literal=aud=<AUD tag>
    ```
 
-4. R2 token: Object Read & Write on `randosense-contrib` only, its own token so it can be revoked alone. Create `randosense-contrib-upload-r2` from it like `randosense-bronze-r2` below.
+4. R2 token: Object Read & Write on `randosense-contrib` only, its own token so it can be revoked alone. Create `randosense-contrib-upload-r2` from it like `randosense-bronze-r2` below. The `gold` job uses the same Secret, to write each contributor's own map (`maps/<id>/`).
 5. Image and deploy: `make -C pipeline/contribute release TAG=x.y.z`, then `make sync-randosense-contribute` in `../homelab`.
 6. Check: the page asks for an Access login, then shows the upload form for a contributor (or "not set up yet"); the same path requested straight from the home IP with the site's Host header answers 403.
 

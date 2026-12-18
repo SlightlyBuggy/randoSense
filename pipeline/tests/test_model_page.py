@@ -86,7 +86,11 @@ class ModelPageTests(unittest.TestCase):
                 (run / "silver_records.csv").write_text(
                     "distance_m,vib_rms_low_g,vib_rms_high_g\n" + "".join(f"{d},{v},\n" for d, v in rows))
                 runs.append(run)
-            data = model_page.data_gathered(passes, runs)
+            data = model_page.data_gathered(passes, dict.fromkeys(runs))
+            self.assertEqual(data["riders"], 1)  # all the owner's
+            friend = {"contributor_id": 2, "status": "resolved"}
+            setups = {runs[0]: None, runs[1]: friend, runs[2]: {"contributor_id": 3, "status": "resolved"}}
+            self.assertEqual(model_page.data_gathered(passes, setups)["riders"], 2)  # 3 put nothing on the map
         self.assertEqual(data["rides"], 2)  # 333 put no passes on the map
         self.assertEqual(data["ridden_miles"], round(4000 / model_page.METERS_PER_MILE, 1))
         self.assertEqual(data["mapped_miles"], round(300 / model_page.METERS_PER_MILE, 1))

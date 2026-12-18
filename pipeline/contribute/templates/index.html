@@ -10,7 +10,7 @@
 <body>
 <main>
 <h1>randoSense: your rides</h1>
-<nav><a href="{{ base }}/" class="here">Rides</a><a href="{{ base }}/setup/">Bike setup</a></nav>
+<nav><a href="{{ base }}/" class="here">Rides</a><a href="{{ base }}/map/">Map</a><a href="{{ base }}/setup/">Bike setup</a></nav>
 {% if error %}<div class="banner err">{{ error }}</div>{% endif %}
 {% if done == "deleted" %}<div class="banner ok">Ride deleted.</div>{% endif %}
 {% if results %}

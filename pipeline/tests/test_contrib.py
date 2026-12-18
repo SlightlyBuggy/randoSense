@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import csv
 import hashlib
+import io
 import json
+import math
 import sys
 import tempfile
 import unittest
@@ -10,7 +13,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from pipeline import contrib, derived, gold  # noqa: E402
+from pipeline import contrib, derived, gold, heatmap  # noqa: E402
 from pipeline.bronze import fit_key as bronze_key  # noqa: E402
 from pipeline.heatmap import ride_passes  # noqa: E402
 from pipeline.network import build_network  # noqa: E402
@@ -181,6 +184,67 @@ class ContributorRidesTests(unittest.TestCase):
         self.assertFalse(any(k.startswith("silver/c2-") for k in self.derived.data))
         self.assertEqual({k for k in self.derived.data if k.startswith("silver/")}, owner_silver)
         self.assertEqual([run.name.split("-")[0] for run in derived.run_directories(local)], ["123"])
+
+    def resolve_setups(self) -> None:
+        """What ride_setup writes with a database: both rides resolved, each its rider's."""
+        for key in [k for k in self.derived.data if k.endswith("/manifest.json") and k.startswith("silver/")]:
+            run = key.split("/")[1]
+            activity = run.rpartition("-")[0]
+            setup = {"status": "resolved", "activity_id": activity, "contributor_id": contrib.contributor_of(activity),
+                     "setup_fingerprint": f"setup-{activity}", "sensor": None, "setup": None}
+            self.derived.data[f"silver/{run}/ride_setup.json"] = json.dumps(setup).encode()
+            # The fake rides carry no vibration readings; give their passes one, so they reach the map.
+            passes_key = f"silver/{run}/segment_passes.csv"
+            rows = list(csv.DictReader(io.StringIO(self.derived.data[passes_key].decode())))
+            assert rows, "the fixture's rides should have segment passes"
+            for row in rows:
+                row.update(median_log_vib_rms_g=math.log(0.1), mean_log_speed=math.log(5.0),
+                           segment_coverage=1.0, moving_point_count=10)
+            out = io.StringIO()
+            writer = csv.DictWriter(out, fieldnames=list(rows[0]))
+            writer.writeheader()
+            writer.writerows(rows)
+            self.derived.data[passes_key] = out.getvalue().encode()
+
+    def test_gold_builds_a_map_per_rider_and_puts_each_contributors_own_in_their_bucket(self) -> None:
+        self.run_update()
+        self.resolve_setups()
+        result = gold.build(self.fresh_pod(), self.bronze, self.derived, self.privacy, self.web,
+                            log=lambda _: None, contrib_bucket=self.contrib)
+        self.assertTrue(result["built"])
+        self.assertNotIn(contrib.map_key(2), self.contrib.data)  # only with --contributor-maps
+        self.assertIn("gold/contributors/c1.html", self.derived.data)
+        self.assertIn("gold/contributors/c2.html", self.derived.data)
+        self.assertIn('href="contributors/c2.html"', self.derived.data["gold/heatmap.html"].decode())
+        self.assertNotIn("contributors/", self.web.data["index.html"].decode())  # never on the public page
+        self.assertIn('"riders"', self.web.data["model.html"].decode())
+
+        output = self.fresh_pod()
+        result = gold.build(output, self.bronze, self.derived, self.privacy, self.web, log=lambda _: None,
+                            contrib_bucket=self.contrib, contributor_maps=True)
+        self.assertTrue(result["built"])  # the flag is part of the fingerprint
+        own = self.contrib.data[contrib.map_key(2)].decode()
+        self.assertIn('"public":true', own)
+        self.assertIn("<title>Your rides</title>", own)
+        self.assertNotIn("c2-rideA", own)
+        self.assertEqual([k for k in self.contrib.data if k.startswith("maps/")], ["maps/2/index.html"])
+
+        # Each rider's map keeps the shared fit but only their own passes.
+        network = derived.pull_network(self.derived, output)
+        runs = derived.run_directories(output)
+        mine = heatmap.build_map(network, runs, output / "c1.html", contributor=1)
+        everyone = heatmap.build_map(network, runs, output / "all.html")
+        self.assertEqual(mine["activity_ids"], ["123"])
+        self.assertEqual(everyone["riders"], [1, 2])
+        self.assertEqual(mine["speed_exponent"], everyone["speed_exponent"])
+
+        # The friend deletes their ride: next update drops its silver, next gold its map.
+        for key in [k for k in self.contrib.data if k.startswith("fit/")]:
+            del self.contrib.data[key]
+        self.run_update()
+        gold.build(self.fresh_pod(), self.bronze, self.derived, self.privacy, self.web, log=lambda _: None,
+                   contrib_bucket=self.contrib, contributor_maps=True)
+        self.assertEqual(self.contrib.data, {})
 
     def test_gold_keeps_only_rides_still_in_their_bucket(self) -> None:
         self.run_update()

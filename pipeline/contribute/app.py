@@ -5,6 +5,11 @@ verifies the Access token itself (``pipeline.access``). Who may use it is ``setu
 a verified email with no contributor row gets a "not set up yet" page. The contributor's ID, never
 their email, is what reaches storage and logs.
 
+The map (``/map/``) is the contributor's own map, built by ``pipeline.gold --contributor-maps``
+into the contributor bucket: their rides only, every privacy area removed, aggregates only. It
+is framed by a page with the navigation and served sandboxed (its scripts run in an opaque
+origin, so they can reach nothing of the page's), with only the map's own sources allowed.
+
 The setup screen (``/setup/``) changes setup history through the ``setup.*`` functions
 (``pipeline.setup_store``), on a connection acting for the signed-in contributor, so row-level
 security keeps every name and row to their own. Additions take a "since" date, so rides already
@@ -31,7 +36,7 @@ from fastapi.templating import Jinja2Templates
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
 
-from pipeline import setup_store
+from pipeline import contrib, setup_store
 from pipeline.access import HEADER, AccessDenied, AccessVerifier, same_origin
 from pipeline.contribute import uploads
 
@@ -42,6 +47,13 @@ TEMPLATE_DIR = Path(__file__).with_name("templates")
 # so at most one (up to MAX_FILE_BYTES) is held in memory.
 MAX_REQUEST_BYTES = 100 * 1024 * 1024
 READ_CHUNK = 1 << 20
+# The contributor's map: Leaflet from unpkg (pinned with SRI in the page), base tiles from ArcGIS,
+# its inline script and styles. Sandboxed to an opaque origin; framed only by this page.
+MAP_CSP = (
+    "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline' https://unpkg.com;"
+    " style-src 'unsafe-inline' https://unpkg.com; img-src https://server.arcgisonline.com https://unpkg.com data:;"
+    " frame-ancestors 'self'"
+)
 SETUP_DONE = {
     "bike": "Bike added.",
     "wheel": "Wheel added.",
@@ -100,12 +112,24 @@ def create_app(
 
     def headers(response: Response) -> Response:
         response.headers["Cache-Control"] = "no-store"
-        response.headers["X-Frame-Options"] = "DENY"
         response.headers["Referrer-Policy"] = "same-origin"
-        response.headers["Content-Security-Policy"] = (
-            "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'"
-        )
+        if response.headers.get("content-security-policy") == MAP_CSP:  # the map frame
+            response.headers["X-Frame-Options"] = "SAMEORIGIN"
+            response.headers["Content-Security-Policy"] = MAP_CSP
+        else:
+            response.headers["X-Frame-Options"] = "DENY"
+            response.headers["Content-Security-Policy"] = (
+                "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none';"
+                " frame-src 'self'"
+            )
         return response
+
+    def run_in_bucket(check: Callable[[], bool]) -> bool:
+        try:
+            return check()
+        except Exception:  # noqa: BLE001 - a storage hiccup shows "no map yet", not an error page
+            log.warning("could not reach the contributor bucket", exc_info=True)
+            return False
 
     @app.get("/healthz", include_in_schema=False)
     def healthz() -> PlainTextResponse:
@@ -213,6 +237,26 @@ def create_app(
             return RedirectResponse(f"{base}/?done=deleted", status_code=303)
 
         return await run_in_threadpool(act)
+
+    # --- map -----------------------------------------------------------------------------------
+
+    @router.get("/map/")
+    def map_index(request: Request) -> Response:
+        has_map = request.state.contributor != contrib.OWNER and run_in_bucket(
+            lambda: bucket.exists(contrib.map_key(request.state.contributor)))
+        return templates.TemplateResponse(request, "map.html", {"base": base, "has_map": has_map})
+
+    @router.get("/map/frame")
+    def map_frame(request: Request) -> Response:
+        page = (None if request.state.contributor == contrib.OWNER
+                else bucket.get(contrib.map_key(request.state.contributor)))
+        if page is None:
+            return PlainTextResponse("No map yet.", status_code=404)
+        return Response(page, media_type="text/html; charset=utf-8", headers={"Content-Security-Policy": MAP_CSP})
+
+    @router.get("/map", include_in_schema=False)
+    def map_no_slash() -> Response:
+        return RedirectResponse(f"{base}/map/", status_code=308)
 
     # --- setup screen --------------------------------------------------------------------------
 
