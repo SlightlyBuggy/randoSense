@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>randoSense: bike setup</title>
+{% include "_style.html" %}
+</head>
+<body>
+<main>
+<h1>randoSense: bike setup</h1>
+<nav><a href="{{ base }}/">Rides</a><a href="{{ base }}/setup/" class="here">Bike setup</a></nav>
+{% if done %}<div class="banner ok">{{ done }}</div>{% endif %}
+{% if error %}<div class="banner err">{{ error }}</div>{% endif %}
+
+{% macro since_field(label="Since") -%}
+<label class="field"><span>{{ label }}</span><input type="date" name="since" value="{{ today }}" max="{{ today }}"></label>
+{%- endmacro %}
+
+{% set wheels = bikes | map(attribute="wheels") | sum(start=[]) %}
+{% set installed = bikes | map(attribute="sensors") | sum(start=[]) %}
+{% set steps = [
+  ("Add your bike", bikes | length > 0),
+  ("Add its wheels", wheels | length > 0),
+  ("Add a tire on each wheel, with its pressure", wheels and wheels | rejectattr("tire") | list | length == 0),
+  ("Say how each wheel is suspended", wheels and wheels | rejectattr("suspension") | list | length == 0),
+  ("Install your sensor", installed | length > 0),
+] %}
+{% if not (steps | map(attribute=1) | select | list | length == steps | length) %}
+<section>
+  <h2>Getting set up</h2>
+  <ol class="steps">
+    {% for text, ok in steps %}<li{% if ok %} class="done"{% endif %}>{{ text }}</li>{% endfor %}
+  </ol>
+  <small>Rides are kept off the map until your sensor is installed on a bike. Use the date fields for when
+    things were first on the bike, so rides you have already uploaded count.</small>
+</section>
+{% endif %}
+
+{% for bike in bikes %}
+<section>
+  <h2>{{ bike.bike }}</h2>
+
+  {% set tired = bike.wheels | selectattr("tire") | list %}
+  {% if tired %}
+  <form method="post" action="{{ base }}/setup/pressure">
+    <input type="hidden" name="bike" value="{{ bike.bike }}">
+    {% for wheel in tired %}
+    <div class="row">
+      <div class="grow"><strong>{{ wheel.position | label }}</strong> · {{ wheel.tire.name }}<br>
+        <small>{% if pressure_checked.get(wheel.tire.name) %}checked {{ pressure_checked[wheel.tire.name] | local }}{% else %}no pressure recorded{% endif %}</small></div>
+      <input type="number" name="psi:{{ wheel.tire.name }}" value="{{ wheel.tire.pressure_psi if wheel.tire.pressure_psi is not none else '' }}"
+             inputmode="decimal" step="0.5" min="5" max="150" required aria-label="{{ wheel.tire.name }} psi"> psi
+    </div>
+    {% endfor %}
+    <div class="actions"><button type="submit">Record pressures</button></div>
+    <small>Unchanged values still record a check at this moment.</small>
+  </form>
+  {% endif %}
+
+  <h3>Wheels</h3>
+  {% for wheel in bike.wheels %}
+  <div class="row"><div class="grow"><strong>{{ wheel.position | label }}</strong> · {{ wheel.wheel }} ({{ wheel.etrto_bead_seat_mm }} mm)<br>
+    <small>{% if wheel.tire %}{{ wheel.tire.name }}: {{ wheel.tire.model }}{% if wheel.tire.nominal_width_mm %} {{ wheel.tire.nominal_width_mm }} mm{% endif %}, {{ wheel.tire.casing | label }}{% else %}no tire yet{% endif %}
+      · {% if wheel.suspension %}{{ {"none": "not suspended", "swing_arm": "swing arm", "inline": "telescopic fork or inline shock"}[wheel.suspension.type] }}{% if wheel.suspension.pivot_offset_mm %}, pivot {{ wheel.suspension.pivot_offset_mm | abs }} mm {{ "ahead of" if wheel.suspension.pivot_offset_mm > 0 else "behind" }} the axle{% endif %}{% else %}suspension not recorded{% endif %}</small></div></div>
+
+  {% if not wheel.tire %}
+  <details open>
+    <summary>Add the {{ wheel.position | label }} tire</summary>
+    <form method="post" action="{{ base }}/setup/tire">
+      <input type="hidden" name="wheel" value="{{ wheel.wheel }}">
+      <label class="field"><span>Name (yours to pick, e.g. "{{ wheel.position | label }}")</span><input type="text" name="name" value="{{ bike.bike }} {{ wheel.position | label }} tire" required maxlength="60"></label>
+      <label class="field"><span>Model</span><input type="text" name="model" placeholder="e.g. GP5000" required maxlength="60"></label>
+      <label class="field"><span>Width (mm, as printed on the tire)</span><input type="number" name="width_mm" step="any" min="10" max="130"></label>
+      <label class="field"><span>Casing</span><select name="casing">{% for c in casings %}<option value="{{ c }}">{{ c | label }}</option>{% endfor %}</select></label>
+      <label class="field"><span>Pressure (psi)</span><input type="number" name="psi" step="0.5" min="5" max="150" inputmode="decimal"></label>
+      {{ since_field("On the wheel since") }}
+      <div class="actions"><button type="submit">Add tire</button></div>
+    </form>
+  </details>
+  {% endif %}
+
+  <details{% if not wheel.suspension %} open{% endif %}>
+    <summary>{{ "Set" if not wheel.suspension else "Change" }} the {{ wheel.position | label }} suspension</summary>
+    <form method="post" action="{{ base }}/setup/suspension">
+      <input type="hidden" name="bike" value="{{ bike.bike }}">
+      <input type="hidden" name="position" value="{{ wheel.position }}">
+      <label class="field"><span>How is the {{ wheel.position | label }} wheel suspended?</span><select name="suspension_type">
+        {% for t in suspension_types %}<option value="{{ t }}"{% if wheel.suspension and wheel.suspension.type == t %} selected{% endif %}>{{ {"none": "not suspended (rigid)", "swing_arm": "swing arm around a pivot", "inline": "telescopic fork or inline shock"}[t] }}</option>{% endfor %}</select></label>
+      <label class="field"><span>Swing arm only: pivot's distance from the axle (mm, + ahead of the axle, − behind)</span><input type="number" name="pivot_offset_mm" step="any" value="{{ wheel.suspension.pivot_offset_mm if wheel.suspension and wheel.suspension.pivot_offset_mm is not none else '' }}"></label>
+      {{ since_field() }}
+      <div class="actions"><button type="submit">Save suspension</button></div>
+    </form>
+  </details>
+  {% endfor %}
+
+  <details{% if not bike.wheels %} open{% endif %}>
+    <summary>Add a wheel</summary>
+    <form method="post" action="{{ base }}/setup/wheel">
+      <input type="hidden" name="bike" value="{{ bike.bike }}">
+      <label class="field"><span>Position</span><select name="position">{% for p in positions %}<option value="{{ p }}"{% if p == ("front" if not bike.wheels else "rear") %} selected{% endif %}>{{ p | label }}</option>{% endfor %}</select></label>
+      <label class="field"><span>Name (yours to pick)</span><input type="text" name="name" value="{{ bike.bike }} {{ 'front' if not bike.wheels else 'rear' }} wheel" required maxlength="60"></label>
+      <label class="field"><span>Rim bead seat diameter (mm): 622 for 700C, 584 for 650B, 559 for 26", 406 for 20"</span><input type="number" name="etrto_bead_seat_mm" value="622" min="150" max="700" step="1" required></label>
+      {{ since_field("On the bike since") }}
+      <div class="actions"><button type="submit">Add wheel</button></div>
+    </form>
+  </details>
+
+  <h3>Sensor</h3>
+  {% for sensor in bike.sensors %}
+  <form method="post" action="{{ base }}/setup/sensor/remove" class="row">
+    <input type="hidden" name="sensor" value="{{ sensor.sensor }}">
+    <div class="grow"><strong>{{ sensor.sensor }}</strong><br>
+      <small>{{ [sensor.mount_location, sensor.mount_method] | select | join(", ") }}{% if sensor.axle_offset_mm is not none %}, {{ sensor.axle_offset_mm | abs }} mm {{ "ahead of" if sensor.axle_offset_mm > 0 else "behind" if sensor.axle_offset_mm < 0 else "at" }} the {{ (sensor.axle or "") | label }} axle{% endif %}{% if sensor.wheel_motion_ratio is not none %} · motion ratio {{ sensor.wheel_motion_ratio }}{% endif %}</small></div>
+    <button type="submit" class="quiet">Remove</button>
+  </form>
+  {% else %}
+  <p class="muted">No sensor installed on this bike.</p>
+  {% endfor %}
+</section>
+{% endfor %}
+
+{% if idle_sensors and bikes %}
+<section>
+  <h2>Install your sensor</h2>
+  {% for s in idle_sensors %}
+  <form method="post" action="{{ base }}/setup/sensor/install">
+    <input type="hidden" name="sensor" value="{{ s.name }}">
+    <h3>{{ s.name }}</h3>
+    <label class="field"><span>Bike</span><select name="bike">{% for bike in bikes %}<option{% if bike.bike == s.last_bike %} selected{% endif %}>{{ bike.bike }}</option>{% endfor %}</select></label>
+    <label class="field"><span>Where on the bike (e.g. "left chainstay")</span><input type="text" name="mount_location" value="{{ s.mount_location or '' }}" required maxlength="60"></label>
+    <label class="field"><span>How it is attached (e.g. "zip ties")</span><input type="text" name="mount_method" value="{{ s.mount_method or '' }}" required maxlength="60"></label>
+    <label class="field"><span>Measured from which axle</span><select name="axle" required>{% for p in positions %}<option value="{{ p }}"{% if p == (s.axle or "rear") %} selected{% endif %}>{{ p | label }}</option>{% endfor %}</select></label>
+    <label class="field"><span>Distance from that axle (mm, + ahead of it, − behind)</span><input type="number" name="axle_offset_mm" value="{{ s.axle_offset_mm if s.axle_offset_mm is not none else '' }}" step="any"></label>
+    <label class="field"><span>Attached to</span><select name="attached_to" required>{% for a in attachments %}<option value="{{ a }}"{% if a == (s.attached_to or "wheel_side") %} selected{% endif %}>{{ "the wheel side (chainstay, swing arm, fork, axle)" if a == "wheel_side" else "the frame above the suspension" }}</option>{% endfor %}</select></label>
+    <label class="field"><span>Orientation (optional)</span><input type="text" name="orientation" value="{{ s.orientation or '' }}" maxlength="60"></label>
+    <label class="field"><span>Notes (optional)</span><input type="text" name="notes" value="{{ s.notes or '' }}" maxlength="200"></label>
+    {{ since_field("Installed since") }}
+    <div class="actions"><button type="submit">Install</button></div>
+  </form>
+  {% endfor %}
+</section>
+{% elif not idle_sensors and not installed %}
+<section><p class="muted">No sensor is registered to you yet. The admin adds it when it ships.</p></section>
+{% endif %}
+
+<section>
+  <details{% if not bikes %} open{% endif %}>
+    <summary>{{ "Add your bike" if not bikes else "Add another bike" }}</summary>
+    <form method="post" action="{{ base }}/setup/bike">
+      <label class="field"><span>Name (yours to pick, e.g. "commuter")</span><input type="text" name="name" required maxlength="60"></label>
+      <div class="actions"><button type="submit">Add bike</button></div>
+    </form>
+  </details>
+</section>
+
+{% if recent %}
+<section>
+  <h2>Recent changes</h2>
+  <ul class="recent">
+    {% for at, what in recent %}<li><small>{{ at | local }}</small> · {{ what }}</li>{% endfor %}
+  </ul>
+</section>
+{% endif %}
+</main>
+</body>
+</html>

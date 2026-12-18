@@ -9,6 +9,7 @@ from __future__ import annotations
 import io
 import struct
 import sys
+import tempfile
 import unittest
 import zipfile
 from datetime import datetime, timedelta, timezone
@@ -248,6 +249,118 @@ class PageTests(unittest.TestCase):
     def test_refuses_to_start_without_verification(self) -> None:
         with self.assertRaises(ValueError):
             create_app(Settings(), None, lambda: None, self.bucket)
+
+
+try:
+    import psycopg
+
+    from pipeline.ride_setup import resolve_ride
+    from pipeline.tests.test_ride_setup import make_run
+    from pipeline.tests.test_setup_db import CONTRIBUTOR_PASSWORD, CONTRIBUTOR_ROLE, DatabaseTestCase, build_dumont
+except ImportError:  # pragma: no cover
+    DatabaseTestCase = unittest.TestCase  # type: ignore[misc,assignment]
+
+
+@needs_web
+class SetupPageTests(DatabaseTestCase):
+    """The setup screen against a real database, connected as randosense_contributor."""
+
+    NOW = datetime(2026, 12, 22, 18, tzinfo=timezone.utc)
+
+    def setUp(self) -> None:
+        super().setUp()
+        build_dumont(self)  # the owner's own setup, which the friend must never see or touch
+        self.friend = self.one("SELECT setup.add_contributor('friend@example.com')")
+        with self.conn.transaction():
+            self.sql("SELECT set_config('randosense.contributor', %s, true)", str(self.friend))
+            self.sql("INSERT INTO setup.sensors (name) VALUES ('xiao-2')")
+        url = self.role_url(CONTRIBUTOR_ROLE, CONTRIBUTOR_PASSWORD)
+        verifier = AccessVerifier(AccessConfig(TEAM, AUD, None), signing_key=lambda _t: KEY.public_key())
+        app = create_app(Settings(), verifier, lambda: psycopg.connect(url, autocommit=True),
+                         MemoryBucket("randosense-contrib"), clock=lambda: self.NOW)
+        self.client = TestClient(app)
+        self.headers = {"Cf-Access-Jwt-Assertion": token(email=FRIEND), **ORIGIN}
+
+    def post(self, path: str, data: dict, status: int = 303):
+        response = self.client.post(f"{BASE}/setup/{path}", data=data, headers=self.headers, follow_redirects=False)
+        self.assertEqual(response.status_code, status, response.text[-500:])
+        return response
+
+    def friend_setup(self, at: datetime):
+        with self.conn.transaction():
+            self.sql("SELECT set_config('randosense.contributor', %s, true)", str(self.friend))
+            return self.one("SELECT setup.resolve_setup('dumont', %s)", at)
+
+    def test_onboarding_end_to_end(self) -> None:
+        page = self.client.get(f"{BASE}/setup/", headers=self.headers)
+        self.assertIn("Getting set up", page.text)
+        self.assertNotIn("q45", page.text)  # the owner's bikes are not theirs to see
+
+        self.post("bike", {"name": "dumont"})  # the owner's name, but theirs is separate
+        self.post("wheel", {"bike": "dumont", "position": "rear", "name": "dumont rear",
+                            "etrto_bead_seat_mm": "622", "since": "2026-12-01"})
+        self.post("tire", {"wheel": "dumont rear", "name": "rear", "model": "GP5000", "width_mm": "28",
+                           "casing": "tubeless", "psi": "70", "since": "2026-12-01"})
+        self.post("suspension", {"bike": "dumont", "position": "rear", "suspension_type": "swing_arm",
+                                 "pivot_offset_mm": "400", "since": "2026-12-01"})
+        self.post("sensor/install", {"sensor": "xiao-2", "bike": "dumont", "mount_location": "chainstay",
+                                     "mount_method": "zip ties", "axle": "rear", "axle_offset_mm": "100",
+                                     "attached_to": "wheel_side", "since": "2026-12-10"})
+
+        setup = self.friend_setup(datetime(2026, 12, 15, tzinfo=timezone.utc))
+        [wheel] = setup["wheels"]
+        self.assertEqual((wheel["tire"]["model"], float(wheel["tire"]["pressure_psi"]), wheel["suspension"]["type"]),
+                         ("GP5000", 70.0, "swing_arm"))
+        self.assertEqual(float(setup["sensors"][0]["wheel_motion_ratio"]), 0.75)
+        # "since" is the start of that day in the page's timezone (America/Chicago)
+        self.assertEqual(self.friend_setup(datetime(2026, 12, 10, 5, 59, tzinfo=timezone.utc))["sensors"], [])
+        self.assertEqual(len(self.friend_setup(datetime(2026, 12, 10, 6, 0, tzinfo=timezone.utc))["sensors"]), 1)
+
+        # A ride they uploaded before entering any of this now resolves to it.
+        self.sql("SELECT setup.set_privacy_ready(%s)", self.friend)
+        with tempfile.TemporaryDirectory() as temp:
+            ride = resolve_ride(self.conn, make_run(Path(temp), f"c{self.friend}-20261214T150000Z",
+                                                    "2026-12-14T15:00:00Z"))
+        self.assertEqual((ride["status"], ride["sensor"], ride["bike"]), ("resolved", "xiao-2", "dumont"))
+
+        page = self.client.get(f"{BASE}/setup/", headers=self.headers)
+        self.assertNotIn("Getting set up", page.text)
+        self.assertIn("motion ratio 0.75", page.text)
+        self.assertIn("rear suspension: swing arm, pivot 400 mm", page.text)
+        self.post("pressure", {"bike": "dumont", "psi:rear": "65"})
+        self.post("sensor/remove", {"sensor": "xiao-2"})
+
+        # The owner's setup is untouched (resolve_ride left this session acting for the friend).
+        self.sql("SELECT set_config('randosense.contributor', '1', false)")
+        owner = self.one("SELECT setup.resolve_setup('dumont', %s)", self.NOW)
+        self.assertEqual([w["tire"]["model"] for w in owner["wheels"]], ["Marathon Racer"] * 3)
+        self.assertEqual(len(owner["sensors"]), 1)
+
+    def test_refusals_are_shown_and_change_nothing(self) -> None:
+        self.post("bike", {"name": "dumont"})
+        self.assertIn("already have one with that name", self.post("bike", {"name": "dumont"}, 400).text)
+        self.assertIn("in the future", self.post("wheel", {"bike": "dumont", "position": "rear", "name": "w",
+                                                           "etrto_bead_seat_mm": "622", "since": "2026-12-30"}, 400).text)
+        self.assertIn("bead seat", self.post("wheel", {"bike": "dumont", "position": "rear", "name": "w",
+                                                       "etrto_bead_seat_mm": "abc"}, 400).text)
+        self.post("wheel", {"bike": "dumont", "position": "rear", "name": "w", "etrto_bead_seat_mm": "622"})
+        self.post("suspension", {"bike": "dumont", "position": "rear", "suspension_type": "swing_arm",
+                                 "pivot_offset_mm": "400"})
+        refused = self.post("sensor/install", {"sensor": "xiao-2", "bike": "dumont", "mount_location": "x",
+                                               "mount_method": "y", "axle": "rear", "axle_offset_mm": "500",
+                                               "attached_to": "wheel_side"}, 400)
+        self.assertIn("is not on its swing arm", refused.text)
+        # The owner's bike is not theirs: no such bike, and nothing is added.
+        self.post("wheel", {"bike": "q45", "position": "rear", "name": "w2", "etrto_bead_seat_mm": "622"}, 400)
+        self.assertEqual(self.one("SELECT count(*) FROM setup.wheels WHERE contributor_id = %s", self.friend), 1)
+        self.assertEqual(self.friend_setup(self.NOW)["sensors"], [])
+        self.assertEqual(self.one("SELECT count(*) FROM setup.wheels WHERE contributor_id = 1"), 3)
+
+    def test_cross_site_posts_are_refused(self) -> None:
+        response = self.client.post(f"{BASE}/setup/bike", data={"name": "x"},
+                                    headers={"Cf-Access-Jwt-Assertion": token(email=FRIEND)})
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(self.one("SELECT count(*) FROM setup.bikes WHERE contributor_id = %s", self.friend), 0)
 
 
 if __name__ == "__main__":
