@@ -306,8 +306,11 @@ class BuildMapTests(unittest.TestCase):
                     writer.writeheader()
                     writer.writerow(row)
                 ratio = 0.5 if activity == "kept" else None
+                # A friend's ride is kept; another friend's is held; "unknown" predates contributors.
+                contributor = {"kept": 2, "held": 3}.get(activity)
                 (run / "ride_setup.json").write_text(json.dumps({
                     "activity_id": activity, "status": status, "sensor": "xiao-1",
+                    **({"contributor_id": contributor} if contributor else {}),
                     "setup": {"sensors": [{"sensor": "xiao-1", "wheel_motion_ratio": ratio}]},
                     "setup_fingerprint": "f1" if status == "resolved" else None,
                 }), encoding="utf-8")
@@ -326,6 +329,18 @@ class BuildMapTests(unittest.TestCase):
             self.assertAlmostEqual(math.exp(pass_roughness_log(p, ConditionFit(0.0, "none", 1, 0))), 1000.0)
             [p] = load_passes(runs[:1], version)
             self.assertAlmostEqual(math.exp(pass_roughness_log(p, ConditionFit(0.0, "none", 1, 0))), 500.0)
+
+            # The public page needs an area of their own for every contributor it shows: the
+            # owner (the ride without a contributor) and contributor 2, not the held contributor 3.
+            far = PrivacyArea(50.0, 50.0, 51.0, 51.0)
+            with self.assertRaisesRegex(ValueError, r"contributor\(s\) 2,"):
+                build_map(network_path, runs, root / "public.html", privacy=PrivacyRules((far,)))
+            with self.assertRaisesRegex(ValueError, r"contributor\(s\) 1,"):
+                build_map(network_path, runs, root / "public.html",
+                          privacy=PrivacyRules((PrivacyArea(50.0, 50.0, 51.0, 51.0, contributor=2),)))
+            summary = build_map(network_path, runs, root / "public.html", privacy=PrivacyRules(
+                (far,), (PrivacyZone(-50.0, -50.0, 100.0, contributor=2),)))
+            self.assertEqual(summary["pass_count"], 2)
 
     def test_motion_ratio_comes_from_the_rides_own_sensor(self) -> None:
         setup = {"status": "resolved", "sensor": "b", "setup": {"sensors": [
@@ -397,3 +412,18 @@ class PrivacyTests(unittest.TestCase):
                 load_privacy_rules(path),
                 PrivacyRules((PrivacyArea(1.0, -3.0, 2.0, -2.0),), (PrivacyZone(1.5, -2.5, 800.0),)),
             )
+            # Tagged with the contributor whose home each protects; untagged ones are the owner's.
+            path.write_text(
+                '{"areas": [{"south": 1, "west": -3, "north": 2, "east": -2},'
+                ' {"south": 5, "west": 5, "north": 6, "east": 6, "contributor": 4}],'
+                ' "zones": [{"lat": 1.5, "lon": -2.5, "radius_m": 800, "contributor": 7}]}',
+                encoding="utf-8",
+            )
+            rules = load_privacy_rules(path)
+            self.assertEqual(rules.areas[1], PrivacyArea(5.0, 5.0, 6.0, 6.0, contributor=4))
+            self.assertEqual(rules.contributors, {1, 4, 7})
+            for tag in ('0', '-1', '"2"', '1.5', 'true', 'null'):
+                path.write_text('{"areas": [{"south": 1, "west": 1, "north": 2, "east": 2, "contributor": %s}]}' % tag,
+                                encoding="utf-8")
+                with self.assertRaises(ValueError, msg=tag):
+                    load_privacy_rules(path)

@@ -14,7 +14,8 @@ locations, so keep it with the other generated output.
 With ``--public`` it writes the page meant for the public web instead: segments that touch any
 privacy area or zone (from a private file outside the repo) are left out before the page is built,
 and segments keep only their geometry, name, and normalized roughness; no timestamps, speeds,
-pass counts, activities, or impact markers.
+pass counts, activities, or impact markers. Every area and zone applies to every rider, and the
+page is refused if a contributor whose rides it shows has no area or zone of their own.
 """
 
 from __future__ import annotations
@@ -83,7 +84,9 @@ JOIN_GAP_M = 1.0
 # {"areas": [{"south": .., "west": .., "north": .., "east": ..}],   lat/lon rectangles
 #  "zones": [{"lat": .., "lon": .., "radius_m": ..}]}                circles
 # A rectangle covering a whole neighbourhood hides more than a circle around a house, whose
-# centre the gaps would eventually give away.
+# centre the gaps would eventually give away. Each may carry "contributor": <id>, the contributor
+# whose home it protects (default 1, the owner), so it can be removed when they leave; it never
+# names them. Every area and zone applies to every rider's rides.
 DEFAULT_PRIVACY_PATH = Path("~/.config/randosense/privacy.json")
 DEFAULT_PUBLIC_OUTPUT = Path("pipeline/output/public/index.html")
 
@@ -361,12 +364,16 @@ def class_labels() -> list[str]:
 
 # --- privacy ----------------------------------------------------------------------------------
 
+# Contributor 1 is the owner (setup.contributors); privacy rules without a contributor are theirs.
+OWNER_CONTRIBUTOR = 1
+
 
 @dataclass(frozen=True)
 class PrivacyZone:
     lat: float
     lon: float
     radius_m: float
+    contributor: int = OWNER_CONTRIBUTOR
 
 
 @dataclass(frozen=True)
@@ -375,6 +382,7 @@ class PrivacyArea:
     west: float
     north: float
     east: float
+    contributor: int = OWNER_CONTRIBUTOR
 
 
 @dataclass(frozen=True)
@@ -384,6 +392,18 @@ class PrivacyRules:
 
     def __bool__(self) -> bool:
         return bool(self.areas or self.zones)
+
+    @property
+    def contributors(self) -> frozenset[int]:
+        """Contributors with at least one area or zone of their own."""
+        return frozenset(rule.contributor for rule in (*self.areas, *self.zones))
+
+
+def rule_contributor(rule: dict[str, Any], label: str) -> int:
+    value = rule.get("contributor", OWNER_CONTRIBUTOR)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{label} has a contributor that is not a contributor id")
+    return value
 
 
 def load_privacy_rules(path: Path) -> PrivacyRules:
@@ -406,7 +426,7 @@ def load_privacy_rules(path: Path) -> PrivacyRules:
             raise ValueError(f"privacy area {i} in {path} needs numeric south, west, north, east") from None
         if not (-90 <= south < north <= 90 and -180 <= west < east <= 180):
             raise ValueError(f"privacy area {i} in {path} is out of range or inverted")
-        areas.append(PrivacyArea(south, west, north, east))
+        areas.append(PrivacyArea(south, west, north, east, rule_contributor(area, f"privacy area {i} in {path}")))
     zones = []
     for i, zone in enumerate(data.get("zones", [])):
         try:
@@ -415,7 +435,7 @@ def load_privacy_rules(path: Path) -> PrivacyRules:
             raise ValueError(f"privacy zone {i} in {path} needs numeric lat, lon, radius_m") from None
         if not (-90 <= lat <= 90 and -180 <= lon <= 180 and radius > 0):
             raise ValueError(f"privacy zone {i} in {path} is out of range")
-        zones.append(PrivacyZone(lat, lon, radius))
+        zones.append(PrivacyZone(lat, lon, radius, rule_contributor(zone, f"privacy zone {i} in {path}")))
     rules = PrivacyRules(tuple(areas), tuple(zones))
     if not rules:
         raise ValueError(f"privacy file {path} has no areas or zones; a public map needs one")
@@ -479,6 +499,26 @@ def is_private(rules: PrivacyRules, line: Sequence[Sequence[float]]) -> bool:
     return any(touches_area(area, line) for area in rules.areas) or any(
         distance_to_polyline_m(zone, line) <= zone.radius_m for zone in rules.zones
     )
+
+
+def ride_contributor(setup: dict[str, Any] | None) -> int:
+    """Whose ride it is: from ride_setup.json, else (no database, or written before contributors)
+    the owner's."""
+    return int((setup or {}).get("contributor_id") or OWNER_CONTRIBUTOR)
+
+
+def check_privacy_coverage(rules: PrivacyRules, setups: dict[Path, dict[str, Any] | None]) -> None:
+    """Refuse a public map with rides from a contributor who has no privacy area of their own.
+
+    The database holds a contributor's rides until their privacy areas are marked ready; this
+    catches the rules file (or the cluster Secret made from it) lagging behind that mark.
+    """
+    missing = sorted({ride_contributor(s) for s in setups.values()} - rules.contributors)
+    if missing:
+        raise ValueError(
+            "the privacy rules have no area or zone for contributor(s) "
+            f"{', '.join(map(str, missing))}, whose rides would be on the public map"
+        )
 
 
 def public_segments(segments: Sequence[dict[str, Any]], rules: PrivacyRules) -> list[dict[str, Any]]:
@@ -777,6 +817,9 @@ def build_map(
     run_directories = list(setups)
     # Setups of the rides that actually put passes on the map.
     contributing = {p["activity_id"] for p in passes}
+    if public:
+        # Every ride not held, whether or not it put passes on the map: stricter, never looser.
+        check_privacy_coverage(privacy, setups)
     fingerprints = {
         s["setup_fingerprint"]
         for s in setups.values()
