@@ -172,6 +172,16 @@ class ContributorRidesTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             contrib.forget(1, self.contrib, self.derived, local)
 
+    def test_a_deleted_ride_loses_its_silver_on_the_next_update(self) -> None:
+        local = self.fresh_pod()
+        self.run_update(local)
+        owner_silver = {k for k in self.derived.data if k.startswith("silver/123-")}
+        self.contrib.data.clear()  # the contributor deleted the ride on the upload page
+        self.run_update(local)
+        self.assertFalse(any(k.startswith("silver/c2-") for k in self.derived.data))
+        self.assertEqual({k for k in self.derived.data if k.startswith("silver/")}, owner_silver)
+        self.assertEqual([run.name.split("-")[0] for run in derived.run_directories(local)], ["123"])
+
     def test_gold_keeps_only_rides_still_in_their_bucket(self) -> None:
         self.run_update()
         self.contrib.data.clear()  # the upload deleted, its silver left behind

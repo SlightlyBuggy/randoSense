@@ -1,5 +1,5 @@
-# Images built from this repo: the garage page (pipeline/garage/Dockerfile) and the pipeline jobs
-# (pipeline/Dockerfile). Send only their code to the build: ride data, outputs and credentials
+# Images built from this repo: the garage page (pipeline/garage/Dockerfile), the contributor page
+# (pipeline/contribute/Dockerfile) and the pipeline jobs (pipeline/Dockerfile). Send only their code to the build: ride data, outputs and credentials
 # must never end up in an image.
 *
 !pipeline/*.py
@@ -9,4 +9,5 @@
 !pipeline/db/*.py
 !pipeline/db/migrations/
 !pipeline/garage/
+!pipeline/contribute/
 **/__pycache__

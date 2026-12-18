@@ -1,0 +1,40 @@
+image:
+  repository: myersc6535/randosense-contribute
+  tag: "0.1.0"
+
+replicaCount: 1
+
+# Below the public map's /randosense prefix; the longer Ingress path wins.
+basePath: /randosense/contribute
+timezone: America/Chicago
+
+database:
+  host: randosense-db-rw
+  name: randosense
+  # basic-auth Secret (username, password) for the randosense_contributor role; the randosense-db
+  # chart's managed role reads the same Secret. The page only looks up who is signed in
+  # (setup.contributor_for_email) until the setup screens arrive.
+  secretName: randosense-contributor-db
+
+# Secret (created out of band, never committed) with keys team_domain (<team>.cloudflareaccess.com)
+# and aud (this page's own Access application's AUD tag, not the garage's). Who may use the page
+# is setup.contributors, not a list here; the app refuses every request without a valid token.
+accessSecretName: randosense-contribute-access
+
+# Secret with keys endpoint, access_key_id, secret_access_key: an R2 token with object read and
+# write on randosense-contrib only (the page stores, lists and deletes the contributor's uploads).
+r2SecretName: randosense-contrib-upload-r2
+
+service:
+  port: 80
+
+ingress:
+  enabled: true
+  className: traefik
+  annotations: {}
+  host: hunterandmarykate.org
+
+# One upload is held in memory at a time (up to 50 MB) while it is checked and stored.
+resources:
+  limits: {cpu: 500m, memory: 384Mi}
+  requests: {cpu: 10m, memory: 64Mi}

@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>randoSense: your rides</title>
+{% include "_style.html" %}
+</head>
+<body>
+<main>
+<h1>randoSense: your rides</h1>
+{% if error %}<div class="banner err">{{ error }}</div>{% endif %}
+{% if done == "deleted" %}<div class="banner ok">Ride deleted.</div>{% endif %}
+{% if results %}
+<section>
+  <h2>Upload results</h2>
+  {% for name, outcome in results %}
+  <div class="row"><div class="grow"><strong>{{ name }}</strong><br><small>{{ outcome }}</small></div></div>
+  {% endfor %}
+</section>
+{% endif %}
+
+{% if can_upload %}
+<section>
+  <h2>Upload rides</h2>
+  <p class="muted">Upload the original FIT file: in Garmin Connect, open the activity, then ⚙ → Export Original
+    (the ZIP it downloads is fine), or copy it from the Edge's <code>Garmin/Activity</code> folder.
+    Only rides recorded with the randoSense field are kept. Up to {{ max_files }} files at once, {{ max_mb }} MB each.</p>
+  <form method="post" action="{{ base }}/upload" enctype="multipart/form-data">
+    <input type="file" name="fit" accept=".fit,.zip" multiple required>
+    <div class="actions"><button type="submit">Upload</button></div>
+  </form>
+</section>
+{% endif %}
+
+<section>
+  <h2>Uploaded</h2>
+  {% for ride in rides %}
+  <div class="row">
+    <div class="grow">Ride of {{ ride.started | local }}<br>
+      <small>uploaded {{ ride.uploaded | local }} · {{ ride.size | megabytes }}</small></div>
+    <form method="post" action="{{ base }}/delete">
+      <input type="hidden" name="ride" value="{{ ride.ride_id }}">
+      <button type="submit" class="quiet">Delete</button>
+    </form>
+  </div>
+  {% else %}
+  <p class="muted">No rides uploaded yet.</p>
+  {% endfor %}
+  <p><small>Rides show on the public roughness map once they're processed, usually within an hour.
+    Deleting a ride removes your file, and the processed ride leaves the map on its next update.</small></p>
+</section>
+
+<section>
+  <details>
+    <summary>What happens to your rides</summary>
+    <ul>
+      <li>Your FIT files, including the GPS track and any heart rate, are kept privately. Only the randoSense admin can see them.</li>
+      <li>The public map shows road roughness combined by road segment, with every privacy area removed, and totals such as the number of riders and miles. Never your track, your times or your heart rate.</li>
+      <li>To leave, ask the admin: your files and processed data are deleted, and the public pages are rebuilt without them.</li>
+    </ul>
+  </details>
+</section>
+</main>
+</body>
+</html>

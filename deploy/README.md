@@ -119,6 +119,25 @@ It edits data, so it must only ever be reached through Cloudflare Access. The ro
 4. Image and deploy: `make -C pipeline/garage release TAG=x.y.z`; in `../homelab/helmfile.yaml` change the release to `installed: true`, then `make sync-randosense-garage` there.
 5. Check: `https://hunterandmarykate.org/randosense/garage/` asks for an Access login, then shows the page; the same path requested straight from the home IP with the site's Host header answers 403.
 
+## Contributor page (`helm/randosense-contribute`)
+
+The page where contributors upload rides (`pipeline/README.md`, "Contributor page"), at `hunterandmarykate.org/randosense/contribute/`. One pod. Like the garage it must only be reached through Cloudflare Access and checks the Access token on every request (403 without a valid one); it refuses to start without the Access Secret.
+
+### One-time setup
+
+1. Database role: `randosense_contributor`, from migration 0005 (its Secret `randosense-contributor-db` is described under "Database").
+2. Cloudflare Access (Zero Trust dashboard): Access → Applications → Add → Self-hosted, a new application, not the garage's. Domain `hunterandmarykate.org`, path `randosense/contribute`. Policy: Allow, include each contributor's email (one-time PIN login). Note the application's Audience (AUD) tag.
+3. Access Secret: the team domain (the garage's) and this application's AUD tag; no emails, since `setup.contributors` decides who gets in:
+
+   ```sh
+   kubectl create secret generic randosense-contribute-access -n default \
+     --from-literal=team_domain=<team>.cloudflareaccess.com --from-literal=aud=<AUD tag>
+   ```
+
+4. R2 token: Object Read & Write on `randosense-contrib` only, its own token so it can be revoked alone. Create `randosense-contrib-upload-r2` from it like `randosense-bronze-r2` below.
+5. Image and deploy: `make -C pipeline/contribute release TAG=x.y.z`, then `make sync-randosense-contribute` in `../homelab`.
+6. Check: the page asks for an Access login, then shows the upload form for a contributor (or "not set up yet"); the same path requested straight from the home IP with the site's Host header answers 403.
+
 ## Pipeline jobs (`helm/randosense-pipeline`)
 
 Jobs running the pipeline image (`pipeline/Dockerfile`, `myersc6535/randosense-pipeline`):

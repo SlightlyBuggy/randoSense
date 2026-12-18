@@ -8,6 +8,7 @@ COPY pipeline/garage/requirements.txt /tmp/requirements.txt
 RUN pip install --no-cache-dir -r /tmp/requirements.txt && rm /tmp/requirements.txt
 COPY pipeline/__init__.py pipeline/__init__.py
 COPY pipeline/db/__init__.py pipeline/db/__init__.py
+COPY pipeline/access.py pipeline/access.py
 COPY pipeline/garage pipeline/garage
 RUN rm -f pipeline/garage/Dockerfile pipeline/garage/Makefile
 

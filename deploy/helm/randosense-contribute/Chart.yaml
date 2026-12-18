@@ -1,0 +1,6 @@
+apiVersion: v2
+name: randosense-contribute
+description: randoSense contributor page (ride uploads) at hunterandmarykate.org/randosense/contribute, behind Cloudflare Access
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

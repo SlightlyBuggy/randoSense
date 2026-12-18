@@ -1,0 +1,25 @@
+# Contributor page image: make -C pipeline/contribute release TAG=0.1.0
+IMAGE     := myersc6535/randosense-contribute
+ROOT      := ../..
+HELM_FILE := $(ROOT)/deploy/helm/randosense-contribute/values.yaml
+
+.PHONY: guard-TAG build push update-helm release deploy
+
+guard-TAG:
+	@[ -n "$(TAG)" ] || (echo "Error: TAG is required -- usage: make <target> TAG=0.1.0" && exit 1)
+
+build: guard-TAG
+	docker build -f Dockerfile -t $(IMAGE):$(TAG) --platform=linux/amd64 $(ROOT)
+
+push: guard-TAG
+	docker push $(IMAGE):$(TAG)
+
+update-helm: guard-TAG
+	sed -i '' 's/^  tag: .*/  tag: "$(TAG)"/' $(HELM_FILE)
+	@echo "Updated $(HELM_FILE) to tag: $(TAG)"
+
+release: build push update-helm
+	@echo "Released $(IMAGE):$(TAG) and updated helm values"
+
+deploy:
+	cd $(ROOT)/../homelab && helmfile sync -l name=randosense-contribute

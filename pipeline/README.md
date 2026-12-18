@@ -214,6 +214,23 @@ RANDOSENSE_DATABASE_URL=... python -m pipeline.garage --dev-no-auth   # http://1
 
 Image and deployment: `make -C pipeline/garage release TAG=x.y.z`, then `deploy/README.md`.
 
+### Contributor page
+
+`pipeline/contribute/` is where contributors upload their rides, at `hunterandmarykate.org/randosense/contribute/`: drop the original FIT file (or the ZIP that Garmin Connect's "Export Original" downloads), see the rides uploaded, delete one. Uploads go to `randosense-contrib` ("Contributor rides" above); `update` picks them up on its next run, and a deleted ride's silver goes on the run after.
+
+- Its own Cloudflare Access application, and the app checks the token itself (`pipeline/access.py`, shared with the garage; each application's audience tag means neither page accepts the other's token). Who may use it is `setup.contributors`: the verified email is looked up with `setup.contributor_for_email`, and an email with no row gets a "not set up yet" page. Logs and storage carry the contributor ID, never the email. The owner signs in to a page with nothing to upload (the owner's rides come from Garmin).
+- A file is stored only if it is a whole, intact FIT activity (length and CRC checked) whose records carry `randoSense_*` developer fields; anything else is refused and never stored. Up to 10 files per upload, 50 MB each, 20 stored per contributor in any 24 hours. A ride's ID is its FIT creation time (`20261221T150000Z`), so the same ride uploaded again lands on the same ride and the newest file wins.
+- It connects as `randosense_contributor` and only calls `contributor_for_email` until the setup screens arrive. Plain HTML forms, no JavaScript; posts must come from the same origin.
+
+Run it locally as a contributor, with no Access check (127.0.0.1 only) and uploads kept in a directory:
+
+```sh
+pip install -r pipeline/contribute/requirements.txt
+python -m pipeline.contribute --dev-contributor 2 --dev-bucket /tmp/contrib   # http://127.0.0.1:8080/randosense/contribute/
+```
+
+Image and deployment: `make -C pipeline/contribute release TAG=x.y.z`, then `deploy/README.md`.
+
 ## Tests
 
 ```sh

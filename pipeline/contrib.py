@@ -15,8 +15,9 @@ sharing an activity ID, so run directories (``<activity id>-<content hash>``), s
 gold all stay keyed by activity ID, and ``contributor_of`` reads the contributor back from it.
 
 ``pull`` mirrors the bucket into a local directory: each ride's newest file lands as
-``<activity id>.fit``, and local files the bucket no longer has are removed, so a contributor who
-leaves disappears from local runs too. ``forget`` is offboarding: it deletes a contributor's files
+``<activity id>.fit``, and local files the bucket no longer has are removed; ``prune_silver``
+(run by ``pipeline.update``) then deletes the silver of rides that are gone, so a ride a
+contributor deletes leaves nothing processed behind. ``forget`` is offboarding: it deletes a contributor's files
 from this bucket, their silver runs from ``randosense-derived``, and their local copies.
 
     python -m pipeline.contrib pull                     # into pipeline/output/contrib/
@@ -121,6 +122,34 @@ def pull(bucket: ContribBucket, destination: Path, log: Callable[[str], None] = 
             counts["removed"] += 1
             log(f"removed {path.name}: no longer in the contributor bucket")
     return counts
+
+
+def prune_silver(derived_bucket: Any | None, output_root: Path, current: set[str],
+                 log: Callable[[str], None] = print) -> int:
+    """Delete silver runs of contributor rides no longer in the contributor bucket (``current``:
+    the activity IDs it holds), in the derived bucket if given and under ``output_root``, so a
+    ride a contributor deletes leaves nothing processed behind. Owner runs are never touched.
+    Returns how many runs went."""
+    from pipeline import derived
+
+    def gone(run_name: str) -> bool:
+        activity = run_name.rpartition("-")[0]
+        return contributor_of(activity) != OWNER and activity not in current
+
+    pruned: set[str] = set()
+    if derived_bucket is not None:
+        for item in derived_bucket.objects(f"{derived.SILVER}c"):
+            run_name = item["key"][len(derived.SILVER):].split("/", 1)[0]
+            if gone(run_name):
+                derived_bucket.delete(item["key"])
+                pruned.add(run_name)
+    for run in derived.run_directories(output_root):
+        if gone(run.name):
+            shutil.rmtree(run)
+            pruned.add(run.name)
+    for run_name in sorted(pruned):
+        log(f"deleted silver {run_name}: its ride is no longer in the contributor bucket")
+    return len(pruned)
 
 
 # --- offboarding --------------------------------------------------------------------------------

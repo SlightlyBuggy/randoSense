@@ -6,7 +6,8 @@
 
 1. ``pipeline.bronze pull`` into ``<output>/bronze/`` (new or changed files only), and
    ``pipeline.contrib pull`` (contributors' uploads, ``randosense-contrib``) into
-   ``<output>/contrib/``, which also removes rides the contributor bucket no longer has.
+   ``<output>/contrib/``, which also removes rides the contributor bucket no longer has, and
+   deletes their silver (locally, and with ``--derived`` in the bucket).
 2. With ``--derived``: pull silver from the derived bucket, so steps that are already current are
    skipped, and use the bucket's network, downloaded only if a ride needs new segment passes.
    Without it: the local network under ``<output>/network/``.
@@ -72,6 +73,8 @@ def update(
     if contrib_bucket is not None:
         counts = contrib.pull(contrib_bucket, contrib_dir, log)
         log(f"contributors: {counts['activities']} rides, {counts['pulled']} pulled, {counts['removed']} removed")
+        current = {path.stem for path in contrib_dir.glob("*.fit")}
+        contrib.prune_silver(derived_bucket, output_root, current, log)
     if derived_bucket is not None:
         log(f"silver: {derived.pull_silver(derived_bucket, output_root)} files pulled")
         versions = derived.network_versions(derived_bucket)

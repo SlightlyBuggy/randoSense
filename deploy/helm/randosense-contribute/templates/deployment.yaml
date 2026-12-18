@@ -1,0 +1,82 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "randosense-contribute.fullname" . }}
+  labels:
+    {{- include "randosense-contribute.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {maxUnavailable: 0, maxSurge: 1}
+  selector:
+    matchLabels:
+      {{- include "randosense-contribute.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "randosense-contribute.selectorLabels" . | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      volumes:
+        - name: tmp
+          emptyDir: {}
+      containers:
+        - name: contribute
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          env:
+            - name: CONTRIBUTE_BASE_PATH
+              value: {{ .Values.basePath | quote }}
+            - name: CONTRIBUTE_TIMEZONE
+              value: {{ .Values.timezone | quote }}
+            - name: CF_ACCESS_TEAM_DOMAIN
+              valueFrom: {secretKeyRef: {name: {{ .Values.accessSecretName }}, key: team_domain}}
+            - name: CF_ACCESS_AUD
+              valueFrom: {secretKeyRef: {name: {{ .Values.accessSecretName }}, key: aud}}
+            - name: R2_RANDOSENSE_CONTRIB_ENDPOINT
+              valueFrom: {secretKeyRef: {name: {{ .Values.r2SecretName }}, key: endpoint}}
+            - name: R2_RANDOSENSE_CONTRIB_ACCESS_KEY_ID
+              valueFrom: {secretKeyRef: {name: {{ .Values.r2SecretName }}, key: access_key_id}}
+            - name: R2_RANDOSENSE_CONTRIB_SECRET_ACCESS_KEY
+              valueFrom: {secretKeyRef: {name: {{ .Values.r2SecretName }}, key: secret_access_key}}
+            - name: PGHOST
+              value: {{ .Values.database.host | quote }}
+            - name: PGDATABASE
+              value: {{ .Values.database.name | quote }}
+            - name: PGUSER
+              valueFrom: {secretKeyRef: {name: {{ .Values.database.secretName }}, key: username}}
+            - name: PGPASSWORD
+              valueFrom: {secretKeyRef: {name: {{ .Values.database.secretName }}, key: password}}
+            - name: PGSSLMODE
+              value: require
+            - name: PGCONNECT_TIMEOUT
+              value: "5"
+          # Give Traefik time to stop routing here before the app exits, so rollouts drop no requests.
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sleep", "15"]
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            initialDelaySeconds: 5
+            periodSeconds: 30
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+            initialDelaySeconds: 2
+            periodSeconds: 10
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
