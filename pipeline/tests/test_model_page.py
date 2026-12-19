@@ -70,6 +70,26 @@ class ModelPageTests(unittest.TestCase):
         self.assertIsNone(data["fit"]["temperature_coef"])
         self.assertIn("Not fitted yet", model_page.render_page(data))
 
+    def test_clear_temperature_effect_is_reported_as_a_finding(self) -> None:
+        data = model_page.summarize(synthetic_passes(0.8, -0.01, self.rides), {})
+        self.assertTrue(model_page.temperature_is_clear(data))
+        page = model_page.render_page(data)
+        self.assertIn("per 10 °C colder</div>", page)
+        self.assertNotIn("No clear effect yet", page)
+
+    def test_temperature_smaller_than_day_to_day_differences_is_not_a_finding(self) -> None:
+        # A small true effect (1% per 10 °C), with rides differing by several percent for other
+        # reasons: every leave-one-out fit keeps the sign, but the effect is lost in the spread.
+        rides = {"r1": 5.0, "r2": 9.0, "r3": 10.0, "r4": 11.0, "r5": 17.0}
+        offsets = {"r1": 0.0, "r2": 0.01, "r3": -0.08, "r4": 0.06, "r5": 0.0}
+        passes = synthetic_passes(0.8, 0.001, rides)
+        for p in passes:
+            p["log_value"] += offsets[p["activity_id"]]
+        data = model_page.summarize(passes, {})
+        self.assertIsNotNone(data["fit"]["temperature_coef"])
+        self.assertFalse(model_page.temperature_is_clear(data))
+        self.assertIn("No clear effect yet", model_page.render_page(data))
+
     def test_data_gathered_counts_sensor_miles_and_each_road_once(self) -> None:
         passes = synthetic_passes(0.8, 0.0, {"111": 10.0, "222": 12.0}, segments=3)
         for p in passes:

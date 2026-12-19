@@ -181,8 +181,9 @@ def sensor_distance_m(run_directory: Path) -> float:
 
 
 def data_gathered(passes: Sequence[dict[str, Any]], setups: dict[Path, dict[str, Any] | None]) -> dict[str, Any]:
-    """Riders and rides that put passes on the map, miles ridden with readings, and miles of road
-    mapped. Riders is a count only: the page never names or numbers them."""
+    """Riders and rides that put passes on the map, miles ridden with readings, and miles of unique
+    surface mapped (each segment once, whichever way and however often it was ridden). Riders is
+    a count only: the page never names or numbers them."""
     contributing = {p["activity_id"] for p in passes}
     runs = [run for run in setups if run_activity_id(run) in contributing]
     ridden = sum(sensor_distance_m(run) for run in runs)
@@ -327,6 +328,31 @@ def speed_chart(data: dict[str, Any]) -> str:
                      "How vibration changes with speed, from passes over the same segments")
 
 
+def ride_spread(rides: Sequence[dict[str, Any]], c: float) -> float | None:
+    """How far rides typically sit from the fitted temperature line (ln, root mean square): the
+    day-to-day differences that temperature does not explain."""
+    if len(rides) < 3:
+        return None
+    mean_t = sum(r["temperature_c"] for r in rides) / len(rides)
+    residuals = [r["vibration"] - c * (r["temperature_c"] - mean_t) for r in rides]
+    mean_r = sum(residuals) / len(residuals)
+    return math.sqrt(sum((r - mean_r) ** 2 for r in residuals) / (len(residuals) - 1))
+
+
+def temperature_is_clear(data: dict[str, Any]) -> bool:
+    """A temperature effect is reported as a finding only when leaving out any one ride keeps its
+    sign, and it changes readings across the rides' temperatures by more than rides typically
+    differ from each other anyway. Otherwise it is too small to tell from day-to-day differences."""
+    c, c_range, rides = data["fit"]["temperature_coef"], data["fit"]["temperature_coef_range"], data["ride_points"]
+    if c is None or not c_range or min(c_range) <= 0 <= max(c_range):
+        return False
+    spread = ride_spread(rides, c)
+    if spread is None:
+        return False
+    span = max(r["temperature_c"] for r in rides) - min(r["temperature_c"] for r in rides)
+    return abs(c) * span > spread
+
+
 def temperature_chart(data: dict[str, Any]) -> str:
     rides, c = data["ride_points"], data["fit"]["temperature_coef"]
     if len(rides) < 2:
@@ -362,9 +388,10 @@ def render_page(data: dict[str, Any]) -> str:
     else:
         effects = sorted([-10 * v for v in c_range]) if c_range else []
         spread = f"leaving out any one ride, {pct(effects[0])} to {pct(effects[-1])}." if effects else ""
-        if effects and effects[0] < 0 < effects[-1]:
+        if not temperature_is_clear(data):
             temp_value = "No clear effect yet"
-            temp_note = f"Best estimate {temperature_effect(c)} per 10 °C colder; {spread}"
+            temp_note = (f"Best estimate {temperature_effect(c)} per 10 °C colder, smaller than the "
+                         f"differences between rides; {spread}")
         else:
             temp_value = f"{temperature_effect(c)} per 10 °C colder"
             temp_note = spread[:1].upper() + spread[1:]
@@ -455,12 +482,11 @@ def render_page(data: dict[str, Any]) -> str:
       <div class="note">with sensor data</div></div>
     <div class="tile"><div class="label">Miles ridden</div><div class="value">{gathered['ridden_miles']:,.1f}</div>
       <div class="note">with the sensor recording</div></div>
-    <div class="tile"><div class="label">Miles of road mapped</div><div class="value">{gathered['mapped_miles']:,.1f}</div>
-      <div class="note">each road counted once</div></div>
+    <div class="tile"><div class="label">Miles of unique surface mapped</div><div class="value">{gathered['mapped_miles']:,.1f}</div></div>
   </div>
   <h2 class="group">Findings so far</h2>
   <div class="tiles">
-    <div class="tile"><div class="label">10% faster</div><div class="value">{speed_effect(b)} vibration</div>
+    <div class="tile"><div class="label">10% faster</div><div class="value">{speed_effect(b)} vibration amplitude</div>
       <div class="note">{html.escape(speed_note)}</div></div>
     <div class="tile"><div class="label">Temperature</div><div class="value">{html.escape(temp_value)}</div>
       <div class="note">{html.escape(temp_note)}</div></div>
