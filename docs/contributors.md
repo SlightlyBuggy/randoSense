@@ -61,7 +61,7 @@ psql "$(kubectl get secret -n default randosense-db-app -o jsonpath='{.data.uri}
 
 7. **Connect IQ field.** Send them `ciq/BikeSensor/bin/BikeSensor.prg` (Monkey C: Build for Device, Edge 1050) with instructions: plug the Edge into a computer, copy the file into `GARMIN/APPS` (on a Mac with OpenMTP), then add the BikeSensor data field to a data screen of their cycling activity profile.
 
-8. **Mail the sensor**, with the mount and a note on placement: the wheel side (chainstay, swing arm or fork) is best, as close to the axle as the mount allows.
+8. **Mail the sensor**, with the mount and a note on placement: the wheel side (chainstay, swing arm or fork) is best, as close to the axle as the mount allows. Also tell them not to ride with another randoSense rider yet: the data field connects to whichever sensor it hears first, so on a shared ride either Edge can record the other bike's sensor, and the ride would look normal. Binding each Edge to its own sensor is planned (`docs/DESIGN.md`, "Riding together").
 
 9. **They set up and ride.** They sign in to the page, enter their bike, wheels, tires, suspension and sensor placement on **Bike setup** (with "since" dates from when the sensor went on), and upload their first ride on **Rides**.
 

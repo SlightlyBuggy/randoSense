@@ -205,6 +205,14 @@ ln RMS_i = r_s + k_b + α · ln v_i + γ · (T_i − 20 °C) + e_i
 - **Energy model:** `Crr_eff = Crr_smooth + c · normalized_roughness`; calibrate `c` with virtual-elevation (Chung) estimates where power data exists
 - **Wind direction optimizer:** Open-Meteo hourly forecast + power model, simulate both loop directions with time-dependent wind; calibrate forecast 10 m wind to measured riding-height wind
 
+- **Riding together: each Edge binds to its own sensor (planned).** Today every sensor advertises the same name and service, and the data field pairs with the first one it hears, both at the start of a ride and when it reconnects after a dropout. With two riders' sensors in range, an Edge can record the other rider's sensor, or switch to it halfway through a ride, and nothing in the FIT file shows it: the pipeline would attach that vibration to the wrong bike's setup. The firmware accepts one connection and stops advertising while connected, so a connected sensor cannot be taken over, but that does not protect the start or a reconnect. The fix, built together:
+  1. *Firmware:* advertise the board's unique ID, a short form in the device name (e.g. `randoSense-3F2A`, also written on the case) and the full 64-bit ID in manufacturer data. This is advertising, not the 1 Hz packet, so Packet v1 is unchanged; document it in `docs/packet-spec.md`.
+  2. *Connect IQ field:* a **Sensor ID** setting (set once in the Connect IQ phone app). The field connects only to the matching sensor, at the start and on every reconnect. With the setting blank it binds to a sensor only if exactly one is in range, saves it, and otherwise shows "Set Sensor ID" rather than guessing. Connect IQ gives no radio address that can be saved between rides, so the ID has to come from the advertisement.
+  3. *FIT file:* write the connected sensor's ID as a session-level developer field (with the device information above), so each file records which sensor measured it.
+  4. *Pipeline:* store the hardware ID on `setup.sensors` (a new migration, plus a step in `docs/contributors.md`), and have `ride_setup` find the sensor by the ID in the FIT file instead of assuming the contributor's only sensor. A ride whose ID is not one of that contributor's sensors is held. Rides recorded before the field keep today's single-sensor rule.
+
+  Steps 1–2 prevent a cross-connection; 3–4 catch one if it still happens. Validate on hardware with two sensors and two Edges (the simulator is not a BLE test). Until then, riders with sensors should not ride together (see `docs/contributors.md`).
+
 ## Roadmap
 
 | Phase | Goal | Status |
