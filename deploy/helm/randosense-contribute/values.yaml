@@ -1,6 +1,6 @@
 image:
   repository: myersc6535/randosense-contribute
-  tag: "0.3.0"
+  tag: "0.3.1"
 
 replicaCount: 1
 
