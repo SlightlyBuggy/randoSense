@@ -1,0 +1,3 @@
+# Only for building road elevation profiles on a computer (python -m pipeline.elevation);
+# the cluster image does not need it. Install on top of requirements.txt.
+rasterio==1.4.3

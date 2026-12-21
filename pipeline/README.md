@@ -48,6 +48,25 @@ python -m pipeline.segments pipeline/output/network/<version>/network.sqlite pip
 
 Set `VALHALLA_URL` or pass `--valhalla-url` to use another Valhalla instance. Segment IDs are only comparable within one network version; see the map-matching notes in `docs/DESIGN.md`.
 
+## Road elevation: USGS 3DEP profiles
+
+`pipeline/elevation.py` gives each stroke of the network an elevation every ~5 m from the USGS 3DEP 1 m bare-earth DEM, for grades in power analysis (the Edge's barometer lags and drifts). Like the network, profiles belong to the map and are built once on a computer: `pipeline/output/network/<version>/elevation.sqlite`, with the tiles and parameters it used in its `meta` table.
+
+- **Which roads.** The 10 km DEM tiles touched by any ridden stroke are downloaded whole into `pipeline/output/dem/` (about 300 MB each), so USGS sees only which squares were fetched, never which roads. Every stroke inside those tiles is profiled, ridden or not. Where several lidar projects cover a tile, the most recently published value wins.
+- **Across the road.** Each sample is the median of five DEM points across the road (±1.5 m, ±3 m), so a road drawn a few metres off still reads the road, not the ditch beside it.
+- **Bridges and tunnels.** Bare-earth DEMs remove bridge decks, so a creek crossing reads as a deep dip. Ways tagged `bridge` or `tunnel` in OSM (read from the extract the network was built from) are replaced by a straight line between the road 10 m beyond each end. Profiles are then smoothed over 25 m.
+- **Review list.** Places where the road drops more than 3 m below the road on both sides within 40 m (before smoothing) are listed in the `dips` table, not changed: usually an untagged bridge in OSM, the fix for which is tagging it there.
+
+```sh
+pip install -r pipeline/requirements-elevation.txt   # rasterio; not in the cluster image
+python -m pipeline.elevation build pipeline/output/network/<version>/network.sqlite pipeline/output \
+  --extract pipeline/output/network/<version>/kansas-latest.osm.pbf
+python -m pipeline.elevation compare pipeline/output/network/<version>/elevation.sqlite \
+  pipeline/output/network/<version>/network.sqlite pipeline/output/<activity-id>-<hash>
+```
+
+The extract comes from the derived bucket (`network/<version>/<extract>.osm.pbf`). `compare` checks a ride's barometric altitude against the profiles: the offset, the residual, grade agreement over 50 m, total climb, and the error on bridges with and without the fix. It prints aggregates only. Rebuild profiles when rides reach new tiles.
+
 ## Bronze: Garmin Connect sync
 
 `pipeline/garmin_sync.py` copies cycling activities from Garmin Connect, from Dec 10, 2026 (the first ride with the sensor mounted) on, into the private R2 bucket `randosense-bronze`, unchanged:
