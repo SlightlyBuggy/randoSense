@@ -104,7 +104,7 @@ class CalibrationTests(unittest.TestCase):
         self.assertLessEqual(ride["cda_90"][1] - ride["cda_90"][0], calibration.MAX_CDA_RANGE)
         self.assertEqual(ride["both_ways"], 1.0)
         self.assertEqual(ride["reasons"], [])
-        self.assertAlmostEqual(ride["garmin_wind"]["speed_m_s"], 1.4, delta=0.05)  # 5 km/h
+        self.assertAlmostEqual(ride["garmin_wind"]["speed_m_s"], 2.2, delta=0.05)  # 5 mph
 
     def test_one_steady_speed_cannot_separate_drag_from_rolling(self) -> None:
         rng = random.Random(5)
@@ -136,9 +136,9 @@ class CalibrationTests(unittest.TestCase):
         self.assertEqual(results["power_rides"], 0)
 
     def test_garmin_wind_units(self) -> None:
-        self.assertEqual(calibration.garmin_wind({"windSpeed": 36, "windDirection": 90, "windGust": 54}),
-                         {"speed_m_s": 10.0, "from_deg": 90, "gust_m_s": 15.0})
-        self.assertEqual(calibration.garmin_wind({"windSpeed": 10, "windSpeedUnit": "mph"})["speed_m_s"], 4.5)
+        self.assertEqual(calibration.garmin_wind({"windSpeed": 10, "windDirection": 90, "windGust": 20}),
+                         {"speed_m_s": 4.5, "from_deg": 90, "gust_m_s": 8.9})  # mph, as the account is set
+        self.assertEqual(calibration.garmin_wind({"windSpeed": 36, "windSpeedUnit": "km/h"})["speed_m_s"], 10.0)
         self.assertIsNone(calibration.garmin_wind({}))
 
 

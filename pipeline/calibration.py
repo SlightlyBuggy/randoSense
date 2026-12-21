@@ -282,12 +282,13 @@ def both_ways_share(items: Sequence[Stretch], run: Path) -> float:
 
 
 def garmin_wind(weather: dict[str, Any] | None) -> dict[str, Any] | None:
-    """Wind from Garmin's weather report, in m/s. Garmin reports speeds in km/h unless told
-    otherwise (``windSpeedUnit``); gusts likewise."""
+    """Wind from Garmin's weather report, in m/s. The report carries no units: they follow the
+    Garmin account's unit setting, which is statute (temperatures in °F, wind in mph), so mph is
+    assumed unless ``windSpeedUnit`` says otherwise; gusts likewise."""
     if not weather or weather.get("windSpeed") is None:
         return None
-    unit = str(weather.get("windSpeedUnit") or "km/h").lower()
-    factor = {"mph": 0.44704, "m/s": 1.0, "mps": 1.0, "kph": 1 / 3.6, "km/h": 1 / 3.6, "kmh": 1 / 3.6}.get(unit, 1 / 3.6)
+    unit = str(weather.get("windSpeedUnit") or "mph").lower()
+    factor = {"mph": 0.44704, "m/s": 1.0, "mps": 1.0, "kph": 1 / 3.6, "km/h": 1 / 3.6, "kmh": 1 / 3.6}.get(unit, 0.44704)
     out = {"speed_m_s": round(float(weather["windSpeed"]) * factor, 1)}
     if weather.get("windDirection") is not None:
         out["from_deg"] = int(weather["windDirection"])
