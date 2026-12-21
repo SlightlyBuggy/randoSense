@@ -13,6 +13,7 @@ import json
 import sys
 import unittest
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -272,6 +273,27 @@ class GaragePageTests(DatabaseTestCase):
     def test_unknown_wheel_position(self) -> None:
         response = self.post("/wheel", {"wheel": "dumont rear", "bike": "dumont", "position": "sidecar"})
         self.assertEqual(response.status_code, 400)
+
+    def test_records_total_mass_in_pounds_or_kilograms(self) -> None:
+        response = self.post("/load", {"bike": "dumont", "mass": "240", "unit": "lb"})
+        self.assertEqual(response.status_code, 303)
+        self.assertEqual(response.headers["location"], f"{BASE}/?done=load")
+        self.assertEqual(self.one("SELECT total_kg FROM setup.bike_load WHERE valid @> %s", self.now), Decimal("108.86"))
+        page = self.client.get(f"{BASE}/?done=load", headers=headers()).text
+        for text in ("Total mass recorded.", "108.9 kg", "(240 lb)", 'value="240.0"', "dumont total mass 108.86 kg"):
+            self.assertIn(text, page)
+        self.now += timedelta(days=1)
+        self.assertEqual(self.post("/load", {"bike": "dumont", "mass": "110", "unit": "kg"}).status_code, 303)
+        self.assertEqual(self.one("SELECT total_kg FROM setup.bike_load WHERE valid @> %s", self.now), Decimal("110.00"))
+        self.assertEqual(self.one("SELECT count(*) FROM setup.bike_load"), 2)  # the earlier mass is kept as history
+
+    def test_refuses_unlikely_masses(self) -> None:
+        for mass, unit in (("5", "kg"), ("1000", "lb"), ("heavy", "lb"), ("100", "stone")):
+            with self.subTest(mass=mass, unit=unit):
+                response = self.post("/load", {"bike": "dumont", "mass": mass, "unit": unit})
+                self.assertEqual(response.status_code, 400)
+        self.assertEqual(self.post("/load", {"bike": "nope", "mass": "100", "unit": "kg"}).status_code, 400)
+        self.assertEqual(self.one("SELECT count(*) FROM setup.bike_load"), 0)
 
     def test_escapes_names(self) -> None:
         self.sql("INSERT INTO setup.bikes (name) VALUES ('<script>alert(1)</script>')")

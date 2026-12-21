@@ -17,7 +17,9 @@
    the fitted speed and temperature factors and the tire pressures collected
    (``<output>/public/model.html``, aggregates only, so one page serves both). When elevation
    profiles sit beside the network: ``pipeline.dips``, the private review map of elevation dips on
-   the owner's routes (``<output>/gold/dips.html``).
+   the owner's routes (``<output>/gold/dips.html``), and ``pipeline.calibration``, which checks each
+   of the owner's power rides for one that separates rolling resistance from drag
+   (``<output>/gold/calibration.html``, private).
 4. With ``--derived``: push them under ``gold/``, then ``gold/manifest.json`` with the fingerprint.
 5. With ``--publish``: ``pipeline.publish`` the public pages (only those whose content changed). The
    manifest is pushed after publishing, so a failed publish is retried on the next run.
@@ -46,7 +48,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from pipeline import bronze, contrib, derived, dips, heatmap, model_page, publish, roughness_model
+from pipeline import bronze, calibration, contrib, derived, dips, heatmap, model_page, publish, roughness_model
 from pipeline.ingest import find_network
 from pipeline.r2 import Bucket, R2Error
 
@@ -72,8 +74,8 @@ def current_runs(output_root: Path, newest: dict[str, str]) -> list[Path]:
 
 
 def fingerprint(runs: Sequence[Path], network_version: str, privacy_path: Path,
-                elevation: str | None = None) -> dict[str, Any]:
-    code = [heatmap.__file__, model_page.__file__, roughness_model.__file__, dips.__file__]
+                elevation: str | None = None, weather: dict[str, Any] | None = None) -> dict[str, Any]:
+    code = [heatmap.__file__, model_page.__file__, roughness_model.__file__, dips.__file__, calibration.__file__]
     inputs = {
         "runs": {
             run.name: {name: sha256_bytes((run / name).read_bytes())
@@ -82,6 +84,7 @@ def fingerprint(runs: Sequence[Path], network_version: str, privacy_path: Path,
         },
         "network_version": network_version,
         "elevation": elevation,
+        "weather": weather or {},
         "code": sha256_bytes(b"".join(Path(path).read_bytes() for path in code)),
         "privacy": sha256_bytes(privacy_path.expanduser().read_bytes()),
     }
@@ -118,7 +121,9 @@ def build(
         local_elevation = local_network.parent / derived.ELEVATION_FILE
         elevation = sha256_bytes(local_elevation.read_bytes()) if local_elevation.exists() else None
     runs = current_runs(output_root, newest)
-    built = fingerprint(runs, version, privacy_path, elevation)
+    # Garmin's weather reports arrive with or after their rides; a new one rebuilds the calibration page.
+    weather = {o["key"]: o.get("etag", o.get("size")) for o in bronze_bucket.objects(bronze.WEATHER_PREFIX)}
+    built = fingerprint(runs, version, privacy_path, elevation, weather)
     built["inputs"]["contributor_maps"] = contributor_maps
     built["fingerprint"] = sha256_bytes(json.dumps(built["inputs"], sort_keys=True).encode())
     gold_dir = output_root / "gold"
@@ -155,11 +160,22 @@ def build(
     log(f"gold: {private['segment_count']} segments from {len(runs)} rides by {len(riders)} rider(s); public page "
         f"{public['segment_count']} segments ({public['withheld_segment_count']} withheld for privacy)")
     review: dict[str, int] | None = None
+    calibrated: dict[str, Any] | None = None
     elevation_path = network_path.parent / derived.ELEVATION_FILE
     if elevation_path.exists():
         review = dips.build_page(network_path, elevation_path, runs, gold_dir / dips.PAGE_NAME)
         log(f"dips: {review['on_route']} on the owner's routes: {review['fix']} to fix in OSM "
             f"({review['fix_confident']} fairly confident), {review['unclear']} unclear, {review['real']} real")
+
+        def weather_for(activity_id: str) -> dict[str, Any] | None:
+            data = bronze_bucket.get(bronze.weather_key(activity_id))
+            return json.loads(data) if data else None
+
+        calibrated = calibration.build_page(network_path, elevation_path, runs, gold_dir / calibration.PAGE_NAME,
+                                            weather_for)
+        log(f"calibration: {calibrated['power_rides']} power ride(s); candidates: "
+            f"{', '.join(calibrated['candidates']) or 'none'}"
+            + (f" (ready: {', '.join(calibrated['ready'])})" if calibrated["ready"] else ""))
     model_path = public_page.parent / model_page.PAGE_NAME
     model = model_page.build_model_page(runs, version, model_path)
     log(f"model page: speed exponent {model['fit']['speed_exponent']}, "
@@ -167,13 +183,15 @@ def build(
     manifest = {**built, "built_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 "private": {k: private[k] for k in ("segment_count", "pass_count", "held_activity_ids",
                                                     "setup_count", "speed_exponent", "temperature_coef")},
-                "public_segment_count": public["segment_count"], "dips": review}
+                "public_segment_count": public["segment_count"], "dips": review, "calibration": calibrated}
     if derived_bucket is not None:
         derived.push_files(derived_bucket, [(gold_dir / PRIVATE_MAP, GOLD + PRIVATE_MAP),
                                             (public_page, GOLD + "public/index.html"),
                                             (model_path, GOLD + "public/" + model_page.PAGE_NAME),
                                             *rider_maps,
-                                            *([(gold_dir / dips.PAGE_NAME, GOLD + dips.PAGE_NAME)] if review else [])],
+                                            *([(gold_dir / dips.PAGE_NAME, GOLD + dips.PAGE_NAME),
+                                               (gold_dir / calibration.PAGE_NAME, GOLD + calibration.PAGE_NAME)]
+                                              if review else [])],
                            log)
     if contributor_maps:
         push_contributor_maps(contrib_bucket, own_maps, log)

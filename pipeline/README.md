@@ -73,6 +73,7 @@ The extract comes from the derived bucket (`network/<version>/<extract>.osm.pbf`
 
 - `fit/<activity id>/<sha256>.fit`: the original FIT file, byte for byte. An R2 bucket lock makes everything under `fit/` permanent: it cannot be overwritten or deleted, even with the sync's own key. If Garmin ever serves a different file for an activity (found with `--recheck`), it is stored next to the first.
 - `activities/<activity id>.json`: Garmin's activity summary and gear, rewritten when the file changes.
+- `weather/<activity id>.json`: Garmin's weather report for the activity (from the station Garmin picks, with wind speed and direction), fetched once; an activity whose report is not ready yet is retried on the next run. `bronze pull` copies it to `<activity id>.weather.json`.
 
 Bronze keeps every cycling activity as Garmin has it, bench tests included; telling measurements apart is the setup step's job (rides without an installed sensor are held). An activity already in bronze is not downloaded again.
 
@@ -175,6 +176,12 @@ When elevation profiles sit beside the network (`elevation.sqlite`, pushed to th
 
 Each popup charts the DEM, the profile the model uses, and the barometer on every crossing, with a link to the OSM way. The barometer lags, so check a fix on the imagery before editing OSM. A fix reaches the profiles when the network is rebuilt from a newer extract (a new network version, which rematches every ride), so collect fixes and rebuild rarely. When rides reach new DEM tiles, rebuild the profiles (`pipeline.elevation build`) and push them with the network.
 
+### Calibration rides
+
+`pipeline/calibration.py` writes the private `gold/calibration.html`: every owner ride with power, judged as a calibration ride for rolling resistance (Crr) and drag area (CdA). Each ride is cut into 60 s stretches without braking; on each, the energy put in (power at 97.5% drivetrain efficiency) equals rolling, drag, climbing (from the elevation profiles) and kinetic energy, and a least-squares fit over the stretches gives Crr and CdA, with a bootstrap range. The two are told apart only by speed: at one steady speed they trade off, so a ride is a candidate only if it has at least 15 stretches, a CdA range under 0.12 m², physical values, at least half its distance ridden both ways, and wind ruled out (Garmin's report at most 3 m/s, and no wind from the ride's own fit). A candidate becomes ready once the garage has a total mass for the ride. Air density is taken at 15 °C for now.
+
+The plan for one: a smooth flat stretch, out and back, laps at two clearly different steady speeds (as slow and as fast as can be held for a few minutes each), on a calm day.
+
 ```sh
 python -m pipeline.gold                        # local: pipeline/output/gold/heatmap.html, public/index.html and model.html
 python -m pipeline.derived pull-gold           # the cluster's private map, into pipeline/output/gold/
@@ -231,7 +238,7 @@ Onboarding and offboarding, step by step: `docs/contributors.md`.
 
 ### Garage page
 
-`pipeline/garage/` is a phone-sized page at `hunterandmarykate.org/randosense/garage/` for the changes made at the bike: record tire pressures (the form is filled with the current values, so a pressure check before a ride is one tap), remove the sensor and reinstall it with the same mount, mount a spare tire or wheel. It shows each bike's current setup and the latest changes. Changes are recorded at the moment they are sent; backdate with the command line.
+`pipeline/garage/` is a phone-sized page at `hunterandmarykate.org/randosense/garage/` for the changes made at the bike: record tire pressures (the form is filled with the current values, so a pressure check before a ride is one tap), remove the sensor and reinstall it with the same mount, mount a spare tire or wheel, and record the total mass as ridden (rider, bike and what is usually carried, in lb or kg; the power analysis uses it). It shows each bike's current setup and the latest changes. Changes are recorded at the moment they are sent; backdate with the command line.
 
 - Plain HTML forms, no JavaScript. FastAPI, with its own `pipeline/garage/requirements.txt`.
 - Behind Cloudflare Access, and the app checks the Access token itself (signature, audience, issuer, expiry, allowed email): requests that reach the cluster without going through Access get 403. Form posts must come from the same origin.

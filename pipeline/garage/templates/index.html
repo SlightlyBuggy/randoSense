@@ -75,6 +75,23 @@
     <p class="muted">No tires mounted.</p>
     {% endif %}
 
+    <h3>Total mass</h3>
+    <form method="post" action="{{ base }}/load">
+      <input type="hidden" name="bike" value="{{ bike.bike }}">
+      <div class="row">
+        <div class="grow">
+          {% if bike.total_kg is not none %}<strong>{{ bike.total_kg | float | round(1) }} kg</strong> ({{ (bike.total_kg | float / 0.45359237) | round | int }} lb)<br>
+          <small>since {{ load_since.get(bike.bike) | local }}</small>{% else %}<small>Not recorded yet.</small>{% endif %}
+        </div>
+        <input type="number" name="mass" inputmode="decimal" step="0.1" min="20" max="880" required
+               aria-label="{{ bike.bike }} total mass"
+               value="{{ ((bike.total_kg | float / 0.45359237) | round(1)) if bike.total_kg is not none else '' }}">
+        <select name="unit" aria-label="unit"><option value="lb" selected>lb</option><option value="kg">kg</option></select>
+      </div>
+      <div class="actions"><button type="submit">Record total mass</button></div>
+      <small>You, the bike, and what you usually carry, as ridden. Power analysis uses it.</small>
+    </form>
+
     <h3>Sensors</h3>
     {% for sensor in bike.sensors %}
     <form method="post" action="{{ base }}/sensor/remove" class="row">

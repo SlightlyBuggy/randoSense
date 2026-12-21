@@ -20,6 +20,11 @@ CASINGS = ("tube", "tubeless", "tubeless_insert")
 MIN_PSI = Decimal(5)
 MAX_PSI = Decimal(150)
 MAX_NAME = 60
+# Total mass: rider, bike and cargo. Stored in kilograms; the pages also take pounds.
+MIN_KG = Decimal(20)
+MAX_KG = Decimal(400)
+KG_PER_LB = Decimal("0.45359237")
+MASS_UNITS = ("lb", "kg")
 
 
 class ChangeRefused(ValueError):
@@ -74,9 +79,18 @@ def overview(conn: psycopg.Connection, now: datetime) -> dict[str, Any]:
             (now,),
         )
     ]
+    load_since = {
+        row["bike"]: row["since"]
+        for row in cur.execute(
+            "SELECT b.name AS bike, bl.valid_from AS since FROM setup.bike_load bl"
+            " JOIN setup.bikes b ON b.id = bl.bike_id WHERE bl.valid @> %s",
+            (now,),
+        )
+    }
     return {
         "bikes": bikes,
         "pressure_checked": checked,
+        "load_since": load_since,
         "idle_sensors": idle_sensors,
         "spare_tires": spare_tires,
         "spare_wheels": spare_wheels,
@@ -112,6 +126,9 @@ def recent_changes(conn: psycopg.Connection, limit: int = 12) -> list[tuple[date
                                               WHEN 'inline' THEN 'inline'
                                               ELSE concat_ws(', ', 'swing arm', 'pivot ' || abs(ws.pivot_offset_mm) || ' mm') END)
             FROM setup.wheel_suspension ws JOIN setup.bikes b ON b.id = ws.bike_id
+          UNION ALL
+            SELECT bl.valid_from, format('%%s total mass %%s kg', b.name, bl.total_kg)
+            FROM setup.bike_load bl JOIN setup.bikes b ON b.id = bl.bike_id
           UNION ALL
             SELECT wob.valid_from, format('%%s on %%s, %%s', w.name, b.name, replace(wob.position, '_', ' '))
             FROM setup.wheel_on_bike wob JOIN setup.wheels w ON w.id = wob.wheel_id
@@ -163,6 +180,32 @@ def install_sensor(conn: psycopg.Connection, sensor: str, bike: str, location: s
         "SELECT setup.install_sensor(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
         (sensor, bike, location, method, axle, axle_offset_mm, attached_to, orientation, notes, now),
     )
+
+
+def parse_mass(text: str, unit: str) -> Decimal:
+    """Total mass in kilograms (to 0.01 kg, so pounds come back exactly) from a form value in
+    pounds or kilograms."""
+    if unit not in MASS_UNITS:
+        raise ChangeRefused(f"unknown unit {unit!r}")
+    try:
+        value = Decimal(str(text).strip())
+    except InvalidOperation:
+        raise ChangeRefused(f"{text!r} is not a mass") from None
+    if not value.is_finite():
+        raise ChangeRefused(f"{text!r} is not a mass")
+    kg = (value * KG_PER_LB if unit == "lb" else value).quantize(Decimal("0.01"))
+    if not MIN_KG <= kg <= MAX_KG:
+        low, high = (MIN_KG, MAX_KG) if unit == "kg" else ((MIN_KG / KG_PER_LB).quantize(Decimal(1)),
+                                                             (MAX_KG / KG_PER_LB).quantize(Decimal(1)))
+        raise ChangeRefused(f"{text} {unit} is outside {low}–{high} {unit}")
+    return kg
+
+
+def set_load(conn: psycopg.Connection, bike: str, total_kg: Decimal, now: datetime) -> None:
+    """Record the bike's total mass (rider, bike and cargo) from ``now``."""
+    if conn.execute("SELECT 1 FROM setup.bikes WHERE name = %s", (bike,)).fetchone() is None:
+        raise ChangeRefused(f"no bike named {bike!r}")
+    conn.execute("SELECT setup.set_load(%s, %s, NULL, %s)", (bike, total_kg, now))
 
 
 def remove_sensor(conn: psycopg.Connection, sensor: str, now: datetime) -> None:

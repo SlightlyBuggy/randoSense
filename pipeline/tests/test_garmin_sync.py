@@ -95,6 +95,15 @@ class FakeGarmin:
     def get_activity_gear(self, activity_id):
         return [{"displayName": "Dumont"}]
 
+    weather_down = False
+    weather_calls: list = []
+
+    def get_activity_weather(self, activity_id):
+        self.weather_calls = self.weather_calls + [activity_id]
+        if self.weather_down:
+            raise OSError("weather service down")
+        return {"windSpeed": 12, "windDirection": 270, "issueDate": "2026-12-11T18:00:00"}
+
 
 class SyncTests(unittest.TestCase):
     def run_sync(self, garmin: FakeGarmin, bucket: FakeBucket, **kwargs) -> dict[str, int]:
@@ -126,6 +135,22 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(len(bucket.list("fit/101/")), 2)
         self.assertEqual(len(json.loads(bucket.data[activity_key("101")])["fit"]), 2)
 
+    def test_weather_is_fetched_once_and_backfilled_and_retried(self) -> None:
+        from pipeline.bronze import weather_key
+
+        garmin, bucket = FakeGarmin({"101": fit_bytes(b"one")}), FakeBucket()
+        garmin.weather_down = True
+        counts = self.run_sync(garmin, bucket)
+        self.assertEqual((counts["stored"], counts["weather"]), (1, 0))  # the ride is stored anyway
+        self.assertNotIn(weather_key("101"), bucket.data)
+        garmin.weather_down = False
+        counts = self.run_sync(garmin, bucket)  # an already-stored ride gets its weather
+        self.assertEqual((counts["unchanged"], counts["weather"]), (1, 1))
+        self.assertEqual(json.loads(bucket.data[weather_key("101")])["windDirection"], 270)
+        self.run_sync(garmin, bucket)
+        self.assertEqual(garmin.weather_calls, ["101", "101"])  # not fetched again once stored
+        self.assertNotIn(weather_key("101"), [k for k in bucket.list("activities/")])
+
     def test_describes_a_file_stored_before_a_crash(self) -> None:
         ride = fit_bytes(b"ride")
         garmin, bucket = FakeGarmin({"101": ride}), FakeBucket()
@@ -155,6 +180,8 @@ class PullTests(unittest.TestCase):
             self.assertEqual((counts["activities"], counts["pulled"]), (2, 2))
             self.assertEqual((local / "101_ACTIVITY.fit").read_bytes(), fit_bytes(b"edited on Garmin"))
             self.assertEqual(json.loads((local / "102.json").read_text())["activity_id"], "102")
+            self.assertEqual(json.loads((local / "102.weather.json").read_text())["windSpeed"], 12)
+            self.assertEqual(counts["weather"], 2)
             bucket.gets.clear()
             counts = pull(bucket, local, log=lambda _: None)
             self.assertEqual((counts["pulled"], counts["unchanged"], bucket.gets), (0, 2, []))

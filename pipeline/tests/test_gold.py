@@ -85,10 +85,13 @@ class GoldTests(unittest.TestCase):
         self.assertIn(f"network/{version}/elevation.sqlite", self.derived.data)
         self.assertTrue(self.run_gold()["built"])  # new profiles: rebuild
         self.assertIn("No dips on your routes", self.derived.data["gold/dips.html"].decode())
-        self.assertNotIn("dips.html", self.web.data)  # private: never published
+        self.assertIn("No power rides yet.", self.derived.data["gold/calibration.html"].decode())
+        self.assertFalse({"dips.html", "calibration.html"} & set(self.web.data))  # private: never published
         manifest = json.loads(self.derived.data["gold/manifest.json"])
         self.assertEqual(manifest["dips"]["on_route"], 0)
         self.assertFalse(self.run_gold()["built"])
+        self.bronze.data["weather/123.json"] = b'{"windSpeed": 10}'
+        self.assertTrue(self.run_gold()["built"])  # a weather report arriving later rebuilds
 
     def test_a_ride_garmin_re_served_counts_once(self) -> None:
         self.run_update()

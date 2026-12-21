@@ -5,7 +5,9 @@ Bronze is the private R2 bucket ``randosense-bronze``. Each activity's original 
 stored once, exactly as Garmin serves it, under ``fit/<activity id>/<sha256>.fit``; an R2 bucket
 lock makes everything under ``fit/`` permanent (no overwrite, no delete, whoever holds the key).
 Next to it, ``activities/<activity id>.json`` keeps Garmin's activity summary and gear, which are
-metadata and may be rewritten. Only cycling activities from ``SINCE`` on are copied: earlier rides
+metadata and may be rewritten, and ``weather/<activity id>.json`` Garmin's weather report for the
+activity (fetched once per activity, so rides stored before weather was kept are filled in; a
+failed request is retried on the next run). Only cycling activities from ``SINCE`` on are copied: earlier rides
 are bench tests and synthetic data, not measurements.
 
 An activity already in bronze is not downloaded again; ``--recheck`` downloads every one and
@@ -41,7 +43,8 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Protocol
 
-from pipeline.bronze import DEFAULT_BUCKET, DEFAULT_R2_ENV, ACTIVITY_PREFIX, FIT_PREFIX, activity_key, fit_key, parse_fit_key
+from pipeline.bronze import (DEFAULT_BUCKET, DEFAULT_R2_ENV, ACTIVITY_PREFIX, FIT_PREFIX, WEATHER_PREFIX, activity_key,
+                             fit_key, parse_fit_key, weather_key)
 from pipeline.r2 import Bucket
 
 # The first ride with the sensor mounted (the setup history starts the same day).
@@ -74,6 +77,7 @@ class GarminLike(Protocol):
                                activitytype: str | None = None, sortorder: str | None = None) -> list[dict]: ...
     def download_activity(self, activity_id: str, dl_fmt: Any = ...) -> bytes: ...
     def get_activity_gear(self, activity_id: int | str) -> Any: ...
+    def get_activity_weather(self, activity_id: str) -> Any: ...
 
 
 class BucketLike(Protocol):
@@ -99,9 +103,19 @@ def sync(
         activity_id, _ = parse_fit_key(key)
         stored_fit.setdefault(activity_id, set()).add(key)
     described = {key[len(ACTIVITY_PREFIX):-len(".json")] for key in bucket.list(ACTIVITY_PREFIX)}
-    counts = {"activities": len(activities), "stored": 0, "changed": 0, "unchanged": 0, "described": 0}
+    weathered = {key[len(WEATHER_PREFIX):-len(".json")] for key in bucket.list(WEATHER_PREFIX)}
+    counts = {"activities": len(activities), "stored": 0, "changed": 0, "unchanged": 0, "described": 0,
+              "weather": 0}
     for summary in activities:
         activity_id = str(summary["activityId"])
+        if activity_id not in weathered:
+            try:
+                weather = garmin.get_activity_weather(activity_id)
+            except Exception as error:  # noqa: BLE001 - weather is optional; retried next run
+                log(f"no weather for {activity_id} yet ({type(error).__name__})")
+            else:
+                bucket.put(weather_key(activity_id), json.dumps(weather, indent=1).encode(), "application/json")
+                counts["weather"] += 1
         have = stored_fit.get(activity_id, set())
         if have and not recheck and activity_id in described:
             counts["unchanged"] += 1
@@ -250,6 +264,7 @@ def main(argv: Iterable[str] | None = None) -> int:
     print(
         f"{counts['activities']} cycling activities since {args.since}: {counts['stored']} new, "
         f"{counts['changed']} changed, {counts['unchanged']} already in {args.bucket}"
+        + (f"; {counts['weather']} weather report(s) stored" if counts["weather"] else "")
     )
     return 0
 

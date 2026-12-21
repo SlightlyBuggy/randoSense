@@ -5,11 +5,14 @@ Layout (filled by ``pipeline.garmin_sync``):
 
     fit/<activity id>/<sha256>.fit      the original FIT file, unchanged; permanent (bucket lock)
     activities/<activity id>.json       Garmin's activity summary and gear
+    weather/<activity id>.json          Garmin's weather report for the activity (a nearby station's
+                                        hourly observation: temperature, wind speed and direction)
 
 ``pull`` copies bronze to a local directory so the pipeline can run on a computer from exactly the
 files the cluster sees, without signing in to Garmin (the cluster holds the only Garmin session).
 Each activity's file lands as ``<activity id>_ACTIVITY.fit``, the name ``pipeline.ingest`` reads
-the activity ID from, with its description next to it as ``<activity id>.json``. When Garmin has
+the activity ID from, with its description next to it as ``<activity id>.json`` and its weather as
+``<activity id>.weather.json`` (fetched whenever the local copy differs, as it may arrive later). When Garmin has
 served more than one file for an activity, the newest is pulled. Files already present with the
 same content are not downloaded again, and every download is checked against its hash.
 
@@ -33,6 +36,7 @@ DEFAULT_R2_ENV = Path("~/.config/randosense/r2-bronze.env")
 DEFAULT_DESTINATION = Path("pipeline/output/bronze")
 FIT_PREFIX = "fit/"
 ACTIVITY_PREFIX = "activities/"
+WEATHER_PREFIX = "weather/"
 
 
 def fit_key(activity_id: str, sha256: str) -> str:
@@ -41,6 +45,10 @@ def fit_key(activity_id: str, sha256: str) -> str:
 
 def activity_key(activity_id: str) -> str:
     return f"{ACTIVITY_PREFIX}{activity_id}.json"
+
+
+def weather_key(activity_id: str) -> str:
+    return f"{WEATHER_PREFIX}{activity_id}.json"
 
 
 def parse_fit_key(key: str) -> tuple[str, str]:
@@ -72,7 +80,16 @@ def _write(path: Path, data: bytes) -> None:
 
 def pull(bucket: ReadableBucket, destination: Path, log: Callable[[str], None] = print) -> dict[str, int]:
     destination.mkdir(parents=True, exist_ok=True)
-    counts = {"activities": 0, "pulled": 0, "unchanged": 0}
+    counts = {"activities": 0, "pulled": 0, "unchanged": 0, "weather": 0}
+    weather_sizes = {o["key"]: o["size"] for o in bucket.objects(WEATHER_PREFIX)}
+    for activity_id in sorted(newest_files(bucket)):
+        key = weather_key(activity_id)
+        target = destination / f"{activity_id}.weather.json"
+        if key in weather_sizes and not (target.exists() and target.stat().st_size == weather_sizes[key]):
+            data = bucket.get(key)
+            if data is not None:
+                _write(target, data)
+                counts["weather"] += 1
     for activity_id, item in sorted(newest_files(bucket).items()):
         counts["activities"] += 1
         _, sha256 = parse_fit_key(item["key"])

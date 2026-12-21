@@ -32,6 +32,7 @@ DONE_MESSAGES = {
     "removed": "Sensor removed.",
     "tire": "Tire mounted.",
     "wheel": "Wheel mounted.",
+    "load": "Total mass recorded.",
 }
 
 
@@ -135,6 +136,16 @@ def create_app(
         except store.ChangeRefused as exc:
             return await run_in_threadpool(page, request, error=str(exc), status=400)
         return await run_in_threadpool(change, request, "pressure", lambda conn, now: store.set_pressures(conn, bike, values, now))
+
+    @router.post("/load")
+    async def load(request: Request) -> Response:
+        form = await request.form()
+        bike = str(form.get("bike", ""))
+        try:
+            kg = store.parse_mass(str(form.get("mass", "")), str(form.get("unit", "")))
+        except store.ChangeRefused as exc:
+            return await run_in_threadpool(page, request, error=str(exc), status=400)
+        return await run_in_threadpool(change, request, "load", lambda conn, now: store.set_load(conn, bike, kg, now))
 
     @router.post("/sensor/install")
     async def install(request: Request) -> Response:
