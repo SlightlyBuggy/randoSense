@@ -6,6 +6,7 @@ Layout:
     silver/<activity id>-<content hash>/<file>      a run directory, as under pipeline/output/
     network/<version>/network.sqlite                the road segmentation (pipeline.network)
     network/<version>/<extract>.osm.pbf             the OSM extract it was built from
+    network/<version>/elevation.sqlite              road elevation profiles (pipeline.elevation), when built
     valhalla/<tileset>/<file>                       Valhalla's tiles and config; <tileset> is the
                                                     tile file's timestamp, which map matching records
     gold/                                           the private map, the public page, and the manifest
@@ -43,6 +44,7 @@ DEFAULT_R2_ENV = Path("~/.config/randosense/r2-derived.env")
 DEFAULT_OUTPUT = Path("pipeline/output")
 SILVER = "silver/"
 NETWORK = "network/"
+ELEVATION_FILE = "elevation.sqlite"
 VALHALLA = "valhalla/"
 TILE_FILE = "valhalla_tiles.tar"
 # What Valhalla needs to serve the tiles (the scripted image's /custom_files).
@@ -142,6 +144,10 @@ def push_network(bucket: DerivedBucket, network_path: Path, extract: Path | None
     finally:
         network.close()
     files = [(network_path, f"{NETWORK}{version}/network.sqlite")]
+    # Elevation profiles are built beside the network for the same version (pipeline.elevation).
+    elevation = network_path.parent / ELEVATION_FILE
+    if elevation.exists():
+        files.append((elevation, f"{NETWORK}{version}/{ELEVATION_FILE}"))
     if extract is not None:
         files.append((extract, f"{NETWORK}{version}/{extract.name}"))
     push_files(bucket, files, log)
@@ -149,7 +155,8 @@ def push_network(bucket: DerivedBucket, network_path: Path, extract: Path | None
 
 
 def pull_network(bucket: DerivedBucket, output_root: Path, version: str | None = None) -> Path:
-    """The network (the only one, or ``version``) under ``<output root>/network/<version>/``."""
+    """The network (the only one, or ``version``) under ``<output root>/network/<version>/``, with its
+    elevation profiles if they were pushed."""
     versions = network_versions(bucket)
     if version is None:
         if len(versions) != 1:
@@ -157,7 +164,8 @@ def pull_network(bucket: DerivedBucket, output_root: Path, version: str | None =
         version = versions[0]
     elif version not in versions:
         raise ValueError(f"no network {version} in the bucket")
-    pull_prefix(bucket, f"{NETWORK}{version}/", output_root / "network" / version, only={"network.sqlite"})
+    pull_prefix(bucket, f"{NETWORK}{version}/", output_root / "network" / version,
+                only={"network.sqlite", ELEVATION_FILE})
     return output_root / "network" / version / "network.sqlite"
 
 

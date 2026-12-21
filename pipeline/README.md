@@ -55,7 +55,7 @@ Set `VALHALLA_URL` or pass `--valhalla-url` to use another Valhalla instance. Se
 - **Which roads.** The 10 km DEM tiles touched by any ridden stroke are downloaded whole into `pipeline/output/dem/` (about 300 MB each), so USGS sees only which squares were fetched, never which roads. Every stroke inside those tiles is profiled, ridden or not. Where several lidar projects cover a tile, the most recently published value wins.
 - **Across the road.** Each sample is the median of five DEM points across the road (±1.5 m, ±3 m), so a road drawn a few metres off still reads the road, not the ditch beside it.
 - **Bridges and tunnels.** Bare-earth DEMs remove bridge decks, so a creek crossing reads as a deep dip. Ways tagged `bridge` or `tunnel` in OSM (read from the extract the network was built from) are replaced by a straight line between the road 10 m beyond each end. Profiles are then smoothed over 25 m.
-- **Review list.** Places where the road drops more than 3 m below the road on both sides within 40 m (before smoothing) are listed in the `dips` table, not changed: usually an untagged bridge in OSM, the fix for which is tagging it there.
+- **Review list.** Places where the road drops more than 2 m below the road on both sides within 40 m (before smoothing) are listed in the `dips` table, not changed: usually an untagged bridge in OSM, the fix for which is tagging it there. Gold turns the ones on the owner's routes into a review map (see "Dips review map" under Gold).
 
 ```sh
 pip install -r pipeline/requirements-elevation.txt   # rasterio; not in the cluster image
@@ -164,6 +164,16 @@ Contributors' home areas go in the same file, each tagged with the contributor's
 Per rider: once more than one rider has rides on the map, the private map links to a private map for each (`gold/contributors/c<id>.html`), and each contributor other than the owner gets their own map, built like the public page (every privacy area removed, whoever's it is; aggregates only): `pipeline/output/contributor-maps/<id>/index.html`. Every per-rider map keeps the speed and temperature fit from all riders' rides. With `--contributor-maps` (the cluster) the contributors' own maps go to `randosense-contrib` as `maps/<id>/index.html`, where the contributor page shows them; a contributor with no rides left loses theirs.
 
 The model page (`pipeline/model_page.py`, served at `/randosense/model.html`) shows the data gathered (riders, as a count only; rides on the map, miles ridden with sensor readings, miles of unique surface mapped, each segment counted once whichever way and however often it was ridden) and what the current fit says: the speed exponent b and temperature coefficient c, each with the range it moves over when any one ride is left out (passes from one ride share that day's conditions, so a per-pass standard error would overstate the certainty), the binned passes behind b, one point per ride behind c, and the rides and passes at each tire pressure on the sensor's axle. Pressure is reported as "being evaluated" until there are at least 3 rides at each of 2 pressures. It holds only aggregates (no locations, times, or activity IDs), so the same page serves both sides; `?embed` shows only the headline numbers, for the project page's preview.
+
+### Dips review map
+
+When elevation profiles sit beside the network (`elevation.sqlite`, pushed to the derived bucket with `push-network`), gold also builds `gold/dips.html` (`pipeline/dips.py`): a private map of the profile's dips that the owner's rides passed within 15 m, with those rides drawn over imagery. Contributors' rides are not used. Each crossing is checked against the barometer: the lowest reading within 15 m of the dip against the highest within 40 m on each side (at least two records each side).
+
+- **Fix in OSM**: the barometer shows at most 30% of the DEM's dip, so the road stayed level where the DEM drops: OSM is likely missing a bridge, or a tagged bridge is drawn short (the popup says when one is within 30 m). *Fairly confident* with two or more crossings agreeing.
+- **Real dip**: the barometer shows at least 60% of it.
+- **Unclear**: in between, or no crossing with records on both sides.
+
+Each popup charts the DEM, the profile the model uses, and the barometer on every crossing, with a link to the OSM way. The barometer lags, so check a fix on the imagery before editing OSM. A fix reaches the profiles when the network is rebuilt from a newer extract (a new network version, which rematches every ride), so collect fixes and rebuild rarely. When rides reach new DEM tiles, rebuild the profiles (`pipeline.elevation build`) and push them with the network.
 
 ```sh
 python -m pipeline.gold                        # local: pipeline/output/gold/heatmap.html, public/index.html and model.html

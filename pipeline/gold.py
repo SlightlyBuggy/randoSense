@@ -9,13 +9,15 @@
    uploaded again, keeps its old run directory, which must not count twice; a contributor's ride
    deleted from the bucket drops out). With ``--derived``, silver is pulled from the bucket first.
 2. A fingerprint of everything the maps are built from: each current run's segment passes, setup
-   and clipped-impact records, the network version, the model and page code, and the privacy
-   rules. If gold was already built from exactly these, nothing is rebuilt (``--force`` to
+   and clipped-impact records, the network version and its elevation profiles, the model and page
+   code, and the privacy rules. If gold was already built from exactly these, nothing is rebuilt (``--force`` to
    rebuild anyway), so the 155 MB network is only downloaded when something changed.
 3. ``pipeline.heatmap``: the private map (``<output>/gold/heatmap.html``) and the public page
    (``<output>/public/index.html``, privacy rules required, as always); ``pipeline.model_page``:
    the fitted speed and temperature factors and the tire pressures collected
-   (``<output>/public/model.html``, aggregates only, so one page serves both).
+   (``<output>/public/model.html``, aggregates only, so one page serves both). When elevation
+   profiles sit beside the network: ``pipeline.dips``, the private review map of elevation dips on
+   the owner's routes (``<output>/gold/dips.html``).
 4. With ``--derived``: push them under ``gold/``, then ``gold/manifest.json`` with the fingerprint.
 5. With ``--publish``: ``pipeline.publish`` the public pages (only those whose content changed). The
    manifest is pushed after publishing, so a failed publish is retried on the next run.
@@ -44,7 +46,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from pipeline import bronze, contrib, derived, heatmap, model_page, publish, roughness_model
+from pipeline import bronze, contrib, derived, dips, heatmap, model_page, publish, roughness_model
 from pipeline.ingest import find_network
 from pipeline.r2 import Bucket, R2Error
 
@@ -69,8 +71,9 @@ def current_runs(output_root: Path, newest: dict[str, str]) -> list[Path]:
     return runs
 
 
-def fingerprint(runs: Sequence[Path], network_version: str, privacy_path: Path) -> dict[str, Any]:
-    code = [heatmap.__file__, model_page.__file__, roughness_model.__file__]
+def fingerprint(runs: Sequence[Path], network_version: str, privacy_path: Path,
+                elevation: str | None = None) -> dict[str, Any]:
+    code = [heatmap.__file__, model_page.__file__, roughness_model.__file__, dips.__file__]
     inputs = {
         "runs": {
             run.name: {name: sha256_bytes((run / name).read_bytes())
@@ -78,6 +81,7 @@ def fingerprint(runs: Sequence[Path], network_version: str, privacy_path: Path) 
             for run in runs
         },
         "network_version": network_version,
+        "elevation": elevation,
         "code": sha256_bytes(b"".join(Path(path).read_bytes() for path in code)),
         "privacy": sha256_bytes(privacy_path.expanduser().read_bytes()),
     }
@@ -106,10 +110,15 @@ def build(
         if len(versions) != 1:
             raise ValueError(f"expected one network in the derived bucket, found {versions or 'none'}")
         version = versions[0]
+        elevation = next((o["etag"] for o in derived_bucket.objects(f"{derived.NETWORK}{version}/")
+                          if o["key"].endswith("/" + derived.ELEVATION_FILE)), None)
     else:
-        version = find_network(output_root / "network").parent.name
+        local_network = find_network(output_root / "network")
+        version = local_network.parent.name
+        local_elevation = local_network.parent / derived.ELEVATION_FILE
+        elevation = sha256_bytes(local_elevation.read_bytes()) if local_elevation.exists() else None
     runs = current_runs(output_root, newest)
-    built = fingerprint(runs, version, privacy_path)
+    built = fingerprint(runs, version, privacy_path, elevation)
     built["inputs"]["contributor_maps"] = contributor_maps
     built["fingerprint"] = sha256_bytes(json.dumps(built["inputs"], sort_keys=True).encode())
     gold_dir = output_root / "gold"
@@ -145,6 +154,12 @@ def build(
                               title="Your rides")
     log(f"gold: {private['segment_count']} segments from {len(runs)} rides by {len(riders)} rider(s); public page "
         f"{public['segment_count']} segments ({public['withheld_segment_count']} withheld for privacy)")
+    review: dict[str, int] | None = None
+    elevation_path = network_path.parent / derived.ELEVATION_FILE
+    if elevation_path.exists():
+        review = dips.build_page(network_path, elevation_path, runs, gold_dir / dips.PAGE_NAME)
+        log(f"dips: {review['on_route']} on the owner's routes: {review['fix']} to fix in OSM "
+            f"({review['fix_confident']} fairly confident), {review['unclear']} unclear, {review['real']} real")
     model_path = public_page.parent / model_page.PAGE_NAME
     model = model_page.build_model_page(runs, version, model_path)
     log(f"model page: speed exponent {model['fit']['speed_exponent']}, "
@@ -152,12 +167,14 @@ def build(
     manifest = {**built, "built_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 "private": {k: private[k] for k in ("segment_count", "pass_count", "held_activity_ids",
                                                     "setup_count", "speed_exponent", "temperature_coef")},
-                "public_segment_count": public["segment_count"]}
+                "public_segment_count": public["segment_count"], "dips": review}
     if derived_bucket is not None:
         derived.push_files(derived_bucket, [(gold_dir / PRIVATE_MAP, GOLD + PRIVATE_MAP),
                                             (public_page, GOLD + "public/index.html"),
                                             (model_path, GOLD + "public/" + model_page.PAGE_NAME),
-                                            *rider_maps], log)
+                                            *rider_maps,
+                                            *([(gold_dir / dips.PAGE_NAME, GOLD + dips.PAGE_NAME)] if review else [])],
+                           log)
     if contributor_maps:
         push_contributor_maps(contrib_bucket, own_maps, log)
     if web_bucket is not None:

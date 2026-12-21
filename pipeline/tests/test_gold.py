@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from pipeline import derived, gold  # noqa: E402
 from pipeline.bronze import fit_key  # noqa: E402
 from pipeline.network import build_network  # noqa: E402
+from pipeline.tests.test_dips import write_elevation  # noqa: E402
 from pipeline.tests.test_ingest import fake_process_activity, fake_valhalla  # noqa: E402
 from pipeline.tests.test_network import osm_xml  # noqa: E402
 from pipeline.tests.test_update import MemoryBucket  # noqa: E402
@@ -28,7 +29,8 @@ class GoldTests(unittest.TestCase):
         osm.write_text(osm_xml(), encoding="utf-8")
         self.bronze, self.derived, self.web = MemoryBucket(), MemoryBucket(), MemoryBucket("randosense-web")
         self.add_ride("123", b"ride one")
-        derived.push_network(self.derived, build_network(osm, self.root / "built"), None, log=lambda _: None)
+        self.network_path = build_network(osm, self.root / "built")
+        derived.push_network(self.derived, self.network_path, None, log=lambda _: None)
         self.privacy = self.root / "privacy.json"
         self.privacy.write_text(json.dumps({"areas": [{"south": 10, "west": 10, "north": 11, "east": 11}]}))
         patcher = patch("pipeline.ingest.process_activity", side_effect=fake_process_activity)
@@ -72,6 +74,21 @@ class GoldTests(unittest.TestCase):
 
         self.privacy.write_text(json.dumps({"areas": [{"south": 20, "west": 20, "north": 21, "east": 21}]}))
         self.assertTrue(self.run_gold()["built"])  # new privacy rules rebuild the public page
+
+    def test_dips_review_map_is_built_once_profiles_exist(self) -> None:
+        self.run_update()
+        self.run_gold()
+        self.assertNotIn("gold/dips.html", self.derived.data)  # no elevation profiles yet
+        version = self.network_path.parent.name
+        write_elevation(self.network_path.parent / "elevation.sqlite", version, {}, [])
+        derived.push_network(self.derived, self.network_path, None, log=lambda _: None)
+        self.assertIn(f"network/{version}/elevation.sqlite", self.derived.data)
+        self.assertTrue(self.run_gold()["built"])  # new profiles: rebuild
+        self.assertIn("No dips on your routes", self.derived.data["gold/dips.html"].decode())
+        self.assertNotIn("dips.html", self.web.data)  # private: never published
+        manifest = json.loads(self.derived.data["gold/manifest.json"])
+        self.assertEqual(manifest["dips"]["on_route"], 0)
+        self.assertFalse(self.run_gold()["built"])
 
     def test_a_ride_garmin_re_served_counts_once(self) -> None:
         self.run_update()
