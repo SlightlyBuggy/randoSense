@@ -89,7 +89,7 @@ class MigrationTests(DatabaseTestCase):
         from pipeline.db.migrate import migrate
 
         self.assertEqual(self.applied, ["0001_setup", "0002_garage_role", "0003_sensor_placement", "0004_pipeline_role",
-                                        "0005_contributors"])
+                                        "0005_contributors", "0006_backfill_load"])
         self.assertEqual(migrate(self.conn), [])
 
     def test_refuses_an_edited_migration(self) -> None:
@@ -226,6 +226,23 @@ class SetupFunctionTests(DatabaseTestCase):
         self.assertEqual(setup["suspension"], {"rear shock": "120 psi"})
         self.assertEqual(setup["sensors"][0]["firmware"], "v1.0.0")
         self.assertEqual(setup["total_kg"], 110)
+
+    def test_backfill_load_fills_the_gap_before_a_later_mass(self) -> None:
+        with self.assertRaisesRegex(errors.InvalidParameterValue, "no total mass after"):
+            self.sql("SELECT setup.backfill_load('dumont', 100, %s)", ts("2026-12-20T00:00:00"))
+        self.sql("SELECT setup.set_load('dumont', 116, NULL, %s)", ts("2026-12-22T10:00:00"))
+        # set_load only appends, so it can't reach back before the later mass.
+        with self.assertRaisesRegex(errors.InvalidParameterValue, "already has a change"):
+            self.sql("SELECT setup.set_load('dumont', 116, NULL, %s)", ts("2026-12-20T10:00:00"))
+        self.sql("SELECT setup.backfill_load('dumont', 116, %s, 'weighed later')", ts("2026-12-20T10:00:00"))
+        self.assertIsNone(self.resolve("dumont", "2026-12-19T12:00:00")["total_kg"])
+        self.assertEqual(self.resolve("dumont", "2026-12-21T12:00:00")["total_kg"], 116)
+        self.assertEqual(self.resolve("dumont", "2026-12-22T12:00:00")["total_kg"], 116)
+        self.assertEqual(self.one("SELECT valid_to FROM setup.bike_load WHERE notes = 'weighed later'"),
+                         ts("2026-12-22T10:00:00"))
+        # Only into a gap, and only before a recorded mass.
+        with self.assertRaisesRegex(errors.InvalidParameterValue, "already has a total mass"):
+            self.sql("SELECT setup.backfill_load('dumont', 100, %s)", ts("2026-12-21T00:00:00"))
 
     def test_unknown_names_are_refused(self) -> None:
         with self.assertRaisesRegex(errors.NoDataFound, 'no tire named "nope"'):

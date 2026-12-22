@@ -254,6 +254,9 @@ def run(conn: psycopg.Connection, args: argparse.Namespace) -> str:
     if command == "load":
         conn.execute("SELECT setup.set_load(%s, %s, %s, %s)", (args.bike, args.kg, args.notes, at))
         return f"{args.bike} load {args.kg} kg"
+    if command == "backfill-load":
+        conn.execute("SELECT setup.backfill_load(%s, %s, %s, %s)", (args.bike, args.kg, at, args.notes))
+        return f"{args.bike} load {args.kg} kg backfilled from {at.isoformat()}"
     raise ValueError(f"unknown command {command}")
 
 
@@ -358,6 +361,11 @@ def build_parser() -> argparse.ArgumentParser:
     load.add_argument("bike")
     load.add_argument("kg", type=Decimal)
     load.add_argument("--notes")
+
+    backfill = command("backfill-load", "record total mass from --at until the next recorded mass (fills a gap only)")
+    backfill.add_argument("bike")
+    backfill.add_argument("kg", type=Decimal)
+    backfill.add_argument("--notes")
     return parser
 
 

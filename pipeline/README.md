@@ -201,7 +201,7 @@ python -m pipeline.db.migrate
 
 Each migration is recorded with its checksum; an applied file is never edited, and the runner refuses to continue if one was. Run migrations as the app user (`randosense`), which owns every object, so the nightly `pg_dump` can read them all.
 
-Change setups through the SQL functions in `setup` (`set_pressure`, `mount_tire`, `mount_wheel`, `install_sensor`, `set_firmware`, `set_suspension`, `set_load`, ...): each ends the current record and starts the next in one transaction, and they only append. `setup.resolve_setup(bike, at)` returns a bike's whole setup at a moment as JSON, and `setup.sensor_bike_at(sensor, at)` which bike a sensor was on.
+Change setups through the SQL functions in `setup` (`set_pressure`, `mount_tire`, `mount_wheel`, `install_sensor`, `set_firmware`, `set_suspension`, `set_load`, ...): each ends the current record and starts the next in one transaction, and they only append. The exception is `backfill_load`, for a total mass weighed later that also held earlier: it fills only the gap before the next recorded mass, and refuses a moment that already has one. `setup.resolve_setup(bike, at)` returns a bike's whole setup at a moment as JSON, and `setup.sensor_bike_at(sensor, at)` which bike a sensor was on.
 
 `python -m pipeline.setup` is the command line for them (same connection settings; `--at` takes an ISO time, local if it has no zone, default now):
 
@@ -213,6 +213,7 @@ python -m pipeline.setup mount-wheel "aeolus rear" dumont rear --at 2026-12-20T0
 python -m pipeline.setup install-sensor xiao-1 dumont --location "rear swing arm" --method "removable clamp" \
     --axle rear --axle-mm 95 --attached-to wheel-side
 python -m pipeline.setup wheel-suspension dumont rear swing-arm --pivot-mm 380 --at 2026-12-10T00:00
+python -m pipeline.setup backfill-load dumont 116.07 --at 2026-12-20T13:00   # a mass weighed later, for earlier rides
 python -m pipeline.setup correct-placement xiao-1 --axle rear --axle-mm 51 --attached-to wheel-side --at 2026-12-10T14:00
 ```
 
