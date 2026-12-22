@@ -569,6 +569,8 @@ PAGE = """<!DOCTYPE html>
   integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
 <style>
   html, body { margin: 0; height: 100%; font: 14px/1.4 system-ui, sans-serif; color: #1f1f1f; }
+  /* The hidden attribute must win over the display rules below (the view toggle, the partial key). */
+  [hidden] { display: none !important; }
   #map { position: absolute; inset: 0; }
   /* The panel floats over the map: a card at the top left on wide screens, a sheet along the
      bottom on phones. Folded, it keeps only its title and the colour scale. */

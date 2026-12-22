@@ -288,6 +288,9 @@ class BuildMapTests(unittest.TestCase):
             self.assertEqual(data["impacts"], [])
             # No pass counts in public, so no passes view either.
             self.assertNotIn("pass_classes", data)
+            # The toggle is in the page but hidden, and its display rule must not override that.
+            self.assertIn('id="view" role="radiogroup" aria-label="Colour segments by" hidden', page)
+            self.assertIn("[hidden] { display: none !important; }", page)
             self.assertEqual({seg["id"] for seg in data["segments"]}, {"10:1:f", "10:3:r"})
             for segment in data["segments"]:
                 self.assertEqual(set(segment), set(PUBLIC_SEGMENT_FIELDS))
