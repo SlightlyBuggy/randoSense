@@ -73,6 +73,17 @@ def current_runs(output_root: Path, newest: dict[str, str]) -> list[Path]:
     return runs
 
 
+def ride_count(runs: int, built: dict[str, Any]) -> str:
+    """How many of the rides gold looked at made it onto the map, and why the others did not:
+    held by the setup step, or resolved but with nothing to map (no Packet v1 readings, or no
+    pass long enough to count)."""
+    mapped, held = len(built["activity_ids"]), len(built["held_activity_ids"])
+    reasons = [f"{held} held"] if held else []
+    if runs - mapped - held > 0:
+        reasons.append(f"{runs - mapped - held} with nothing to map")
+    return f"{mapped} of {runs} rides" + (f" ({', '.join(reasons)})" if reasons else "")
+
+
 def fingerprint(runs: Sequence[Path], network_version: str, privacy_path: Path,
                 elevation: str | None = None, weather: dict[str, Any] | None = None) -> dict[str, Any]:
     code = [heatmap.__file__, model_page.__file__, roughness_model.__file__, dips.__file__, calibration.__file__]
@@ -157,8 +168,8 @@ def build(
             own_maps[rider] = output_root / "contributor-maps" / str(rider) / "index.html"
             heatmap.build_map(network_path, runs, own_maps[rider], privacy=privacy, contributor=rider,
                               title="Your rides")
-    log(f"gold: {private['segment_count']} segments from {len(runs)} rides by {len(riders)} rider(s); public page "
-        f"{public['segment_count']} segments ({public['withheld_segment_count']} withheld for privacy)")
+    log(f"gold: {private['segment_count']} segments from {ride_count(len(runs), private)} by {len(riders)} rider(s); "
+        f"public page {public['segment_count']} segments ({public['withheld_segment_count']} withheld for privacy)")
     review: dict[str, int] | None = None
     calibrated: dict[str, Any] | None = None
     elevation_path = network_path.parent / derived.ELEVATION_FILE
