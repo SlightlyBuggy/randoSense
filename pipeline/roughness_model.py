@@ -159,7 +159,7 @@ def _least_squares(rows: Sequence[tuple[Sequence[float], float, float]]) -> list
     k = len(rows[0][0])
     xtx = [[sum(w * x[i] * x[j] for x, _, w in rows) for j in range(k)] for i in range(k)]
     xty = [sum(w * x[i] * y for x, y, w in rows) for i in range(k)]
-    # Gauss-Jordan elimination with partial pivoting; k is 1 or 2.
+    # Gauss-Jordan elimination with partial pivoting; k is small (speed, temperature, pressure).
     m = [row + [b] for row, b in zip(xtx, xty)]
     for col in range(k):
         pivot = max(range(col, k), key=lambda r: abs(m[r][col]))

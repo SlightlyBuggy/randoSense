@@ -55,14 +55,61 @@ class ModelPageTests(unittest.TestCase):
         for point in data["speed_bins"]:
             self.assertAlmostEqual(point["vibration"], 0.8 * point["speed"], delta=0.02)
 
-    def test_pressure_is_ready_only_with_several_rides_at_two_pressures(self) -> None:
+    @staticmethod
+    def pressure_rides(order: list[tuple[str, float]], e: float, offsets: dict[str, float] | None = None):
+        """Passes over the same segments, one ride per (activity, psi) in ride order, with
+        vibration scaling as psi^e and each ride shifted by its own day-to-day offset."""
+        passes = synthetic_passes(0.8, 0.0, {a: 10.0 for a, _ in order})
+        psi = dict(order)
+        for p in passes:
+            p["log_value"] += e * math.log(psi[p["activity_id"]]) + (offsets or {}).get(p["activity_id"], 0.0)
+        setups = {Path(a): {**setup_for(a, v), "ride_start": f"2026-12-{10 + i:02d}T15:00:00Z"}
+                  for i, (a, v) in enumerate(order)}
+        return passes, setups
+
+    def test_pressure_needs_several_rides_at_two_pressures(self) -> None:
         passes = synthetic_passes(0.8, 0.0, {"a": 10, "b": 10, "c": 10, "d": 10, "e": 10, "f": 10})
         setups = {Path(a): setup_for(a, psi) for a, psi in [("a", 60), ("b", 60), ("c", 60), ("d", 50), ("e", 50)]}
         data = model_page.summarize(passes, setups)
         self.assertEqual([(p["psi"], p["rides"]) for p in data["pressures"]], [(50.0, 2), (60.0, 3), (None, 1)])
+        self.assertEqual(data["pressure_check"]["reason"], "rides")
         self.assertFalse(data["pressure_ready"])
-        setups[Path("f")] = setup_for("f", 50)
-        self.assertTrue(model_page.summarize(passes, setups)["pressure_ready"])
+
+    def test_pressure_ridden_in_one_stretch_each_is_not_yet_testable(self) -> None:
+        # A real effect, but every 60 psi ride came before every 50 psi ride: pressure is
+        # indistinguishable from anything else that changed between the two stretches.
+        order = [("a", 60), ("b", 60), ("c", 60), ("d", 50), ("e", 50), ("f", 50)]
+        data = model_page.summarize(*self.pressure_rides(order, 0.4))
+        self.assertEqual(data["pressure_check"]["switches"], 1)
+        self.assertEqual(data["pressure_check"]["reason"], "order")
+        self.assertFalse(data["pressure_ready"])
+        self.assertIn("switch back and forth", model_page.render_page(data))
+
+    def test_a_lone_ride_at_another_pressure_does_not_count_as_alternating(self) -> None:
+        # 60 → 55 → 50 changes pressure twice, but 60 and 50 were each still ridden in one stretch.
+        order = [("a", 60), ("b", 60), ("c", 60), ("g", 55), ("d", 50), ("e", 50), ("f", 50)]
+        data = model_page.summarize(*self.pressure_rides(order, 0.4))
+        self.assertEqual(data["pressure_check"]["switches"], 1)
+        self.assertEqual(data["pressure_check"]["reason"], "order")
+        self.assertFalse(data["pressure_ready"])
+
+    def test_clear_pressure_effect_once_pressures_alternate(self) -> None:
+        order = [("a", 60), ("b", 50), ("c", 60), ("d", 50), ("e", 60), ("f", 50)]
+        offsets = {"a": 0.0, "b": 0.01, "c": -0.01, "d": 0.0, "e": 0.01, "f": -0.01}
+        data = model_page.summarize(*self.pressure_rides(order, 0.4, offsets))
+        check = data["pressure_check"]
+        self.assertTrue(check["clear"], check)
+        self.assertAlmostEqual(check["effect"], 0.4 * math.log(50 / 60), delta=0.01)  # about −7%
+        self.assertTrue(data["pressure_ready"])
+        self.assertIn(f"{model_page.pct(check['effect'])} at 50 vs 60 psi</div>", model_page.render_page(data))
+
+    def test_pressure_effect_smaller_than_day_to_day_differences_is_not_a_finding(self) -> None:
+        order = [("a", 60), ("b", 50), ("c", 60), ("d", 50), ("e", 60), ("f", 50)]
+        offsets = {"a": 0.0, "b": 0.06, "c": -0.08, "d": -0.02, "e": 0.07, "f": 0.05}
+        data = model_page.summarize(*self.pressure_rides(order, 0.1, offsets))
+        self.assertFalse(data["pressure_ready"])
+        self.assertIn(data["pressure_check"]["reason"], ("sign", "spread"))
+        self.assertIn("No clear effect yet", model_page.render_page(data))
 
     def test_temperature_not_fitted_until_rides_span_enough(self) -> None:
         passes = synthetic_passes(0.8, 0.0, {"r1": 10.0, "r2": 11.0, "r3": 12.0})

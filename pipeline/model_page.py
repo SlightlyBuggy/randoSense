@@ -41,8 +41,10 @@ from pipeline.roughness_model import (
     REFERENCE_SPEED_M_S,
     REFERENCE_TEMPERATURE_C,
     ConditionFit,
+    _least_squares,
     fit_conditions,
     known_offset,
+    temperature_usable,
     weighted_mean,
     within_segment_deviations,
 )
@@ -50,10 +52,13 @@ from pipeline.roughness_model import (
 PAGE_NAME = "model.html"
 SPEED_BINS = 10
 # A pressure term needs several rides at each of at least two pressures: with one ride at a
-# pressure, that ride's day-to-day difference would pass for the pressure's effect. Until then the
-# page reports what has been collected.
+# pressure, that ride's day-to-day difference would pass for the pressure's effect. It also needs
+# the pressures to alternate in time: with every ride at one pressure before every ride at the
+# other, anything else that changed in between (the mount settling, the season) would pass for it.
+# Until the effect is clear (``pressure_check``) the page reports what has been collected.
 MIN_PRESSURE_LEVELS = 2
 MIN_RIDES_PER_PRESSURE = 3
+MIN_PRESSURE_SWITCHES = 2  # changes of pressure from one ride to the next, in ride order
 MPH_PER_M_S = 2.236936
 METERS_PER_MILE = 1609.344
 # Silver columns that carry a Packet v1 reading; a record with either counts as collecting data.
@@ -164,6 +169,105 @@ def pressure_counts(passes: Sequence[dict[str, Any]], setups: dict[Path, dict[st
             for psi in sorted(rides, key=lambda v: (v is None, v or 0))]
 
 
+def ride_order(passes: Sequence[dict[str, Any]], setups: dict[Path, dict[str, Any] | None]) -> list[str]:
+    """Activities in the order they were ridden: by the ride start in ``ride_setup.json``, else the
+    earliest pass, else the activity ID."""
+    earliest: dict[str, str] = {}
+    for p in passes:
+        if p.get("start_timestamp"):
+            a, t = p["activity_id"], str(p["start_timestamp"])
+            earliest[a] = min(earliest.get(a, t), t)
+    start = {**earliest, **{s["activity_id"]: str(s["ride_start"]) for s in setups.values() if s and s.get("ride_start")}}
+    return sorted({p["activity_id"] for p in passes}, key=lambda a: (start.get(a, ""), a))
+
+
+def pressure_fit(passes: Sequence[dict[str, Any]], pressure_of: dict[str, float]) -> tuple[float, dict[str, float]] | None:
+    """The pressure coefficient e (ln vibration per ln psi), fitted alongside speed (and temperature,
+    when usable) from passes over the same segments, and each ride's average residual: how far it
+    sits from the fit, which is what is left of the day-to-day differences."""
+    use_temperature = temperature_usable(passes)
+    passes = [p for p in passes if p["activity_id"] in pressure_of
+              and (not use_temperature or p.get("temperature_c") is not None)]
+
+    def xs(p: dict[str, Any]) -> list[float]:
+        pressure = math.log(pressure_of[p["activity_id"]])
+        return [p["log_speed"], p["temperature_c"], pressure] if use_temperature else [p["log_speed"], pressure]
+
+    locations: dict[tuple[int, int], list[dict[str, Any]]] = defaultdict(list)
+    for p in passes:
+        locations[(p["stroke_id"], p["segment_index"])].append(p)
+    rows, owners = [], []
+    for group in locations.values():
+        if len({pressure_of[p["activity_id"]] for p in group}) < 2:
+            continue  # only places ridden at more than one pressure say anything about pressure
+        weights = [p.get("weight", 1.0) for p in group]
+        x_means = [weighted_mean(column, weights) for column in zip(*(xs(p) for p in group))]
+        y_mean = weighted_mean([p["log_value"] - known_offset(p) for p in group], weights)
+        for p, w in zip(group, weights):
+            rows.append(([v - m for v, m in zip(xs(p), x_means)], p["log_value"] - known_offset(p) - y_mean, w))
+            owners.append(p["activity_id"])
+    if len(rows) < 3:
+        return None
+    coefs = _least_squares(rows)
+    if coefs is None:
+        return None
+    residuals: dict[str, list[tuple[float, float]]] = defaultdict(list)
+    for (x, y, w), activity in zip(rows, owners):
+        residuals[activity].append((y - sum(c * v for c, v in zip(coefs, x)), w))
+    by_ride = {a: weighted_mean([r for r, _ in rs], [w for _, w in rs]) for a, rs in residuals.items()}
+    return coefs[-1], by_ride
+
+
+def pressure_check(passes: Sequence[dict[str, Any]], setups: dict[Path, dict[str, Any] | None]) -> dict[str, Any]:
+    """Whether the rides show a pressure effect clearly enough to become a model term, and why not
+    if they do not. Like temperature, it is clear only when leaving out any one ride keeps its sign
+    and it changes readings across the pressures ridden by more than rides typically differ from
+    each other anyway; on top of that the pressures must have alternated in time. Aggregates
+    only: the page is public."""
+    pressure_of = {s["activity_id"]: p for s in setups.values() if s and (p := axle_pressure(s)) is not None}
+    known = [p for p in passes if p["activity_id"] in pressure_of]
+    rides_at: dict[float, set[str]] = defaultdict(set)
+    for p in known:
+        rides_at[pressure_of[p["activity_id"]]].add(p["activity_id"])
+    levels = sorted(psi for psi, rides in rides_at.items() if len(rides) >= MIN_RIDES_PER_PRESSURE)
+    # Changes of pressure count only between the pressures compared: a single ride at some other
+    # pressure between two stretches would otherwise pass for alternating.
+    order = [psi for a in ride_order(known, setups) if (psi := pressure_of[a]) in levels]
+    switches = sum(1 for a, b in zip(order, order[1:]) if a != b)
+    out: dict[str, Any] = {"levels": levels, "switches": switches, "effect": None, "effect_range": None,
+                           "ride_spread": None, "clear": False, "reason": "rides"}
+    if len(levels) < MIN_PRESSURE_LEVELS:
+        return out
+    out["reason"] = "order" if switches < MIN_PRESSURE_SWITCHES else "fit"
+    fitted = pressure_fit(known, pressure_of)
+    if fitted is None:
+        return out
+    span = math.log(min(levels) / max(levels))  # lowest pressure compared with the highest
+    e, by_ride = fitted
+    out["effect"] = rounded(e * span)
+    effects = []
+    for activity in sorted(by_ride):
+        rest = [p for p in known if p["activity_id"] != activity]
+        if len({pressure_of[p["activity_id"]] for p in rest}) >= 2 and (refit := pressure_fit(rest, pressure_of)):
+            effects.append(refit[0] * span)
+    if effects:
+        out["effect_range"] = [rounded(min(effects)), rounded(max(effects))]
+    if len(by_ride) >= 3:
+        values = list(by_ride.values())
+        mean = sum(values) / len(values)
+        out["ride_spread"] = rounded(math.sqrt(sum((v - mean) ** 2 for v in values) / (len(values) - 1)))
+    if out["reason"] == "order":
+        return out
+    steady = bool(effects) and len(effects) == len(by_ride) and (min(effects) > 0 or max(effects) < 0)
+    if not steady:
+        out["reason"] = "sign"
+    elif out["ride_spread"] is None or abs(e * span) <= out["ride_spread"]:
+        out["reason"] = "spread"
+    else:
+        out["clear"], out["reason"] = True, None
+    return out
+
+
 def sensor_distance_m(run_directory: Path) -> float:
     """Distance ridden between consecutive records that both carry a sensor reading."""
     path = run_directory / "silver_records.csv"
@@ -200,6 +304,7 @@ def summarize(passes: Sequence[dict[str, Any]], setups: dict[Path, dict[str, Any
     spread = leave_one_out(passes)
     temperatures = [p["temperature_c"] for p in passes if p.get("temperature_c") is not None]
     pressures = pressure_counts(passes, setups)
+    pressure = pressure_check(passes, setups)
     return {
         "public": True,
         "page": "model",
@@ -223,9 +328,10 @@ def summarize(passes: Sequence[dict[str, Any]], setups: dict[Path, dict[str, Any
         "speed_bins": [{k: rounded(v) if isinstance(v, float) else v for k, v in b.items()} for b in speed_bins(rows, fit)] if rows else [],
         "ride_points": [{k: rounded(v) if isinstance(v, float) else v for k, v in p.items()} for p in ride_points(rows, fit)],
         "pressures": pressures,
-        "pressure_ready": len([p for p in pressures if p["psi"] is not None and p["rides"] >= MIN_RIDES_PER_PRESSURE])
-                          >= MIN_PRESSURE_LEVELS,
-        "pressure_rule": {"levels": MIN_PRESSURE_LEVELS, "rides": MIN_RIDES_PER_PRESSURE},
+        "pressure_check": pressure,
+        "pressure_ready": pressure["clear"],
+        "pressure_rule": {"levels": MIN_PRESSURE_LEVELS, "rides": MIN_RIDES_PER_PRESSURE,
+                          "switches": MIN_PRESSURE_SWITCHES},
     }
 
 
@@ -353,6 +459,32 @@ def temperature_is_clear(data: dict[str, Any]) -> bool:
     return abs(c) * span > spread
 
 
+def pressure_finding(data: dict[str, Any]) -> tuple[str, str]:
+    """The tire pressure tile: its headline and the note saying what it rests on, or what is
+    still missing."""
+    check, need = data["pressure_check"], data["pressure_rule"]
+    levels = check["levels"]
+    if check["reason"] == "rides":
+        return "Being evaluated", (f"Tested once there are {need['rides']}+ rides at each of "
+                                   f"{need['levels']}+ pressures.")
+    low, high = f"{min(levels):g}", f"{max(levels):g} psi"
+    estimate = f"best estimate {pct(check['effect'])} at {low} vs {high}" if check["effect"] is not None else ""
+    loo = check["effect_range"]
+    spread = f"leaving out any one ride, {pct(min(loo))} to {pct(max(loo))}" if loo else ""
+    if check["reason"] == "order":
+        return "Being evaluated", (f"Each pressure was ridden in one stretch, so its effect can't yet be told from "
+                                   f"other changes over time; needs rides that switch back and forth"
+                                   + (f" ({estimate} so far)." if estimate else "."))
+    if check["reason"] in ("sign", "fit"):
+        return "No clear effect yet", (f"{estimate[:1].upper() + estimate[1:]}, but leaving out one ride changes "
+                                       f"its direction; {spread}." if estimate else "Not enough overlap to fit yet.")
+    if check["reason"] == "spread":
+        return "No clear effect yet", (f"{estimate[:1].upper() + estimate[1:]}, smaller than the differences "
+                                       f"between rides; {spread}.")
+    return f"{pct(check['effect'])} at {low} vs {high}", (spread[:1].upper() + spread[1:] + "."
+                                                           if spread else "") + " Clear enough to add to the model next."
+
+
 def temperature_chart(data: dict[str, Any]) -> str:
     rides, c = data["ride_points"], data["fit"]["temperature_coef"]
     if len(rides) < 2:
@@ -399,10 +531,7 @@ def render_page(data: dict[str, Any]) -> str:
                   if b_range else f"Exponent b = {b:.2f}.")
     known = [p for p in data["pressures"] if p["psi"] is not None]
     pressure_value = ", ".join(f"{p['rides']} at {p['psi']:g} psi" for p in known) or "none recorded"
-    need = data["pressure_rule"]
-    pressure_note = ("Enough rides to start fitting; the term is next." if data["pressure_ready"]
-                     else f"Added to the model once there are {need['rides']}+ rides at each of "
-                          f"{need['levels']}+ pressures.")
+    pressure_value_tile, pressure_note = pressure_finding(data)
     pressure_rows = "".join(
         f"<tr><td>{'%g psi' % p['psi'] if p['psi'] is not None else 'not recorded'}</td>"
         f"<td>{p['rides']}</td><td>{p['passes']:,}</td></tr>" for p in data["pressures"])
@@ -490,7 +619,7 @@ def render_page(data: dict[str, Any]) -> str:
       <div class="note">{html.escape(speed_note)}</div></div>
     <div class="tile"><div class="label">Temperature</div><div class="value">{html.escape(temp_value)}</div>
       <div class="note">{html.escape(temp_note)}</div></div>
-    <div class="tile"><div class="label">Tire pressure</div><div class="value">Being evaluated</div>
+    <div class="tile"><div class="label">Tire pressure</div><div class="value">{html.escape(pressure_value_tile)}</div>
       <div class="note">Rides so far: {html.escape(pressure_value)}. {html.escape(pressure_note)}</div></div>
   </div>
   <div class="full">
