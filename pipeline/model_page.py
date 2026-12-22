@@ -31,6 +31,7 @@ import json
 import math
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -169,29 +170,47 @@ def pressure_counts(passes: Sequence[dict[str, Any]], setups: dict[Path, dict[st
             for psi in sorted(rides, key=lambda v: (v is None, v or 0))]
 
 
-def ride_order(passes: Sequence[dict[str, Any]], setups: dict[Path, dict[str, Any] | None]) -> list[str]:
-    """Activities in the order they were ridden: by the ride start in ``ride_setup.json``, else the
-    earliest pass, else the activity ID."""
+def ride_starts(passes: Sequence[dict[str, Any]], setups: dict[Path, dict[str, Any] | None]) -> dict[str, str]:
+    """Each ride's start (ISO, UTC): the ride start in ``ride_setup.json``, else its earliest pass."""
     earliest: dict[str, str] = {}
     for p in passes:
         if p.get("start_timestamp"):
             a, t = p["activity_id"], str(p["start_timestamp"])
             earliest[a] = min(earliest.get(a, t), t)
-    start = {**earliest, **{s["activity_id"]: str(s["ride_start"]) for s in setups.values() if s and s.get("ride_start")}}
+    return {**earliest, **{s["activity_id"]: str(s["ride_start"]) for s in setups.values() if s and s.get("ride_start")}}
+
+
+def ride_order(passes: Sequence[dict[str, Any]], setups: dict[Path, dict[str, Any] | None]) -> list[str]:
+    """Activities in the order they were ridden: by start (``ride_starts``), else the activity ID."""
+    start = ride_starts(passes, setups)
     return sorted({p["activity_id"] for p in passes}, key=lambda a: (start.get(a, ""), a))
 
 
-def pressure_fit(passes: Sequence[dict[str, Any]], pressure_of: dict[str, float]) -> tuple[float, dict[str, float]] | None:
+def ride_days(passes: Sequence[dict[str, Any]], setups: dict[Path, dict[str, Any] | None]) -> dict[str, float]:
+    """Days from the first ride to each ride's start, for rides whose start is known."""
+    starts = {a: datetime.fromisoformat(s.replace("Z", "+00:00")) for a, s in ride_starts(passes, setups).items()}
+    if not starts:
+        return {}
+    first = min(starts.values())
+    return {a: (s - first).total_seconds() / 86400 for a, s in starts.items()}
+
+
+def pressure_fit(passes: Sequence[dict[str, Any]], pressure_of: dict[str, float],
+                 day_of: dict[str, float] | None = None) -> tuple[float, dict[str, float]] | None:
     """The pressure coefficient e (ln vibration per ln psi), fitted alongside speed (and temperature,
     when usable) from passes over the same segments, and each ride's average residual: how far it
-    sits from the fit, which is what is left of the day-to-day differences."""
+    sits from the fit, which is what is left of the day-to-day differences. With ``day_of`` (days
+    since the first ride), a steady drift over time is fitted too, so it can't pass for pressure."""
     use_temperature = temperature_usable(passes)
     passes = [p for p in passes if p["activity_id"] in pressure_of
-              and (not use_temperature or p.get("temperature_c") is not None)]
+              and (not use_temperature or p.get("temperature_c") is not None)
+              and (day_of is None or p["activity_id"] in day_of)]
 
     def xs(p: dict[str, Any]) -> list[float]:
-        pressure = math.log(pressure_of[p["activity_id"]])
-        return [p["log_speed"], p["temperature_c"], pressure] if use_temperature else [p["log_speed"], pressure]
+        columns = [p["log_speed"]] + ([p["temperature_c"]] if use_temperature else [])
+        if day_of is not None:
+            columns.append(day_of[p["activity_id"]])
+        return columns + [math.log(pressure_of[p["activity_id"]])]  # pressure last: coefs[-1]
 
     locations: dict[tuple[int, int], list[dict[str, Any]]] = defaultdict(list)
     for p in passes:
@@ -222,8 +241,11 @@ def pressure_check(passes: Sequence[dict[str, Any]], setups: dict[Path, dict[str
     """Whether the rides show a pressure effect clearly enough to become a model term, and why not
     if they do not. Like temperature, it is clear only when leaving out any one ride keeps its sign
     and it changes readings across the pressures ridden by more than rides typically differ from
-    each other anyway; on top of that the pressures must have alternated in time. Aggregates
-    only: the page is public."""
+    each other anyway; on top of that the pressures must have alternated in time, and the effect
+    must hold with a steady drift over time fitted alongside it: leaving out any one ride, it keeps
+    its sign and still exceeds the ride-to-ride spread. (Readings drifting down while the later
+    rides happen to be at the lower pressure would otherwise pass for a pressure effect.)
+    Aggregates only: the page is public."""
     pressure_of = {s["activity_id"]: p for s in setups.values() if s and (p := axle_pressure(s)) is not None}
     known = [p for p in passes if p["activity_id"] in pressure_of]
     rides_at: dict[float, set[str]] = defaultdict(set)
@@ -235,7 +257,8 @@ def pressure_check(passes: Sequence[dict[str, Any]], setups: dict[Path, dict[str
     order = [psi for a in ride_order(known, setups) if (psi := pressure_of[a]) in levels]
     switches = sum(1 for a, b in zip(order, order[1:]) if a != b)
     out: dict[str, Any] = {"levels": levels, "switches": switches, "effect": None, "effect_range": None,
-                           "ride_spread": None, "clear": False, "reason": "rides"}
+                           "drift_effect": None, "drift_range": None, "ride_spread": None, "clear": False,
+                           "reason": "rides"}
     if len(levels) < MIN_PRESSURE_LEVELS:
         return out
     out["reason"] = "order" if switches < MIN_PRESSURE_SWITCHES else "fit"
@@ -264,8 +287,30 @@ def pressure_check(passes: Sequence[dict[str, Any]], setups: dict[Path, dict[str
     elif out["ride_spread"] is None or abs(e * span) <= out["ride_spread"]:
         out["reason"] = "spread"
     else:
-        out["clear"], out["reason"] = True, None
+        out["reason"] = "drift" if not drift_holds(out, known, pressure_of, ride_days(known, setups), span, e) else None
+        out["clear"] = out["reason"] is None
     return out
+
+
+def drift_holds(out: dict[str, Any], known: Sequence[dict[str, Any]], pressure_of: dict[str, float],
+                day_of: dict[str, float], span: float, e: float) -> bool:
+    """Whether the pressure effect survives a steady drift over time fitted alongside it: with the
+    drift in the fit and any one ride left out, the same sign as ``e`` and more than the ride spread.
+    Fills in ``drift_effect`` and ``drift_range``."""
+    with_drift = pressure_fit(known, pressure_of, day_of)
+    if with_drift is None:
+        return False
+    out["drift_effect"] = rounded(with_drift[0] * span)
+    effects = []
+    for activity in sorted(with_drift[1]):
+        rest = [p for p in known if p["activity_id"] != activity]
+        refit = pressure_fit(rest, pressure_of, day_of) if len({pressure_of[p["activity_id"]] for p in rest}) >= 2 else None
+        if refit is None:
+            return False  # without this ride, pressure and time can't be told apart
+        effects.append(refit[0] * span)
+    out["drift_range"] = [rounded(min(effects)), rounded(max(effects))]
+    sign = 1 if e * span > 0 else -1
+    return all(sign * effect > out["ride_spread"] for effect in effects)
 
 
 def sensor_distance_m(run_directory: Path) -> float:
@@ -481,8 +526,17 @@ def pressure_finding(data: dict[str, Any]) -> tuple[str, str]:
     if check["reason"] == "spread":
         return "No clear effect yet", (f"{estimate[:1].upper() + estimate[1:]}, smaller than the differences "
                                        f"between rides; {spread}.")
-    return f"{pct(check['effect'])} at {low} vs {high}", (spread[:1].upper() + spread[1:] + "."
-                                                           if spread else "") + " Clear enough to add to the model next."
+    if check["reason"] == "drift":
+        drift = check["drift_range"]
+        allowing = (f"allowing for a steady drift over time, leaving out one ride gives {pct(min(drift))} to "
+                    f"{pct(max(drift))}" if drift else "allowing for a steady drift over time, it can't be told apart")
+        return "Being evaluated", (f"{estimate[:1].upper() + estimate[1:]}, but {allowing}, not always more than "
+                                   f"rides differ anyway; needs more rides switching back and forth.")
+    drift = check["drift_range"]
+    return f"{pct(check['effect'])} at {low} vs {high}", ((spread[:1].upper() + spread[1:] + "." if spread else "")
+                                                           + (f" Allowing for a drift over time, {pct(min(drift))} to "
+                                                              f"{pct(max(drift))}." if drift else "")
+                                                           + " Clear enough to add to the model next.")
 
 
 def temperature_chart(data: dict[str, Any]) -> str:

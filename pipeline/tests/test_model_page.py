@@ -56,15 +56,18 @@ class ModelPageTests(unittest.TestCase):
             self.assertAlmostEqual(point["vibration"], 0.8 * point["speed"], delta=0.02)
 
     @staticmethod
-    def pressure_rides(order: list[tuple[str, float]], e: float, offsets: dict[str, float] | None = None):
+    def pressure_rides(order: list[tuple[str, float]], e: float, offsets: dict[str, float] | None = None,
+                       days: Sequence[int] | None = None):
         """Passes over the same segments, one ride per (activity, psi) in ride order, with
-        vibration scaling as psi^e and each ride shifted by its own day-to-day offset."""
+        vibration scaling as psi^e and each ride shifted by its own day-to-day offset. Rides are a
+        day apart, or on the given days of December."""
         passes = synthetic_passes(0.8, 0.0, {a: 10.0 for a, _ in order})
         psi = dict(order)
         for p in passes:
             p["log_value"] += e * math.log(psi[p["activity_id"]]) + (offsets or {}).get(p["activity_id"], 0.0)
-        setups = {Path(a): {**setup_for(a, v), "ride_start": f"2026-12-{10 + i:02d}T15:00:00Z"}
-                  for i, (a, v) in enumerate(order)}
+        days = days or [10 + i for i in range(len(order))]
+        setups = {Path(a): {**setup_for(a, v), "ride_start": f"2026-12-{day:02d}T15:00:00Z"}
+                  for day, (a, v) in zip(days, order)}
         return passes, setups
 
     def test_pressure_needs_several_rides_at_two_pressures(self) -> None:
@@ -102,6 +105,30 @@ class ModelPageTests(unittest.TestCase):
         self.assertAlmostEqual(check["effect"], 0.4 * math.log(50 / 60), delta=0.01)  # about −7%
         self.assertTrue(data["pressure_ready"])
         self.assertIn(f"{model_page.pct(check['effect'])} at 50 vs 60 psi</div>", model_page.render_page(data))
+
+    def test_a_drift_over_time_does_not_pass_for_pressure(self) -> None:
+        # No pressure effect: readings sink 1% a day, the 50 psi rides happen to come later, and
+        # the last ride, back at 60, reads a little high by chance. On pressure alone that looks
+        # clear; with the drift fitted too, leaving out one ride leaves no effect.
+        order = [("a", 60), ("b", 60), ("c", 60), ("d", 50), ("e", 50), ("f", 50), ("g", 50), ("h", 60)]
+        days = (11, 12, 14, 15, 18, 20, 21, 22)
+        noise = (0.0, 0.01, -0.01, 0.005, -0.012, 0.01, -0.004, 0.02)
+        offsets = {a: -0.01 * (day - days[0]) + n for (a, _), day, n in zip(order, days, noise)}
+        data = model_page.summarize(*self.pressure_rides(order, 0.0, offsets, days=days))
+        check = data["pressure_check"]
+        self.assertEqual(check["switches"], 2)
+        self.assertEqual(check["reason"], "drift", check)
+        self.assertFalse(data["pressure_ready"])
+        self.assertIn("steady drift over time", model_page.render_page(data))
+
+    def test_clear_effect_holds_with_a_drift_fitted_alongside(self) -> None:
+        # A real effect plus a drift: alternating rides still separate the two.
+        order = [("a", 60), ("b", 50), ("c", 60), ("d", 50), ("e", 60), ("f", 50), ("g", 60), ("h", 50)]
+        offsets = {a: -0.005 * i for i, (a, _) in enumerate(order)}
+        data = model_page.summarize(*self.pressure_rides(order, 0.4, offsets))
+        check = data["pressure_check"]
+        self.assertTrue(check["clear"], check)
+        self.assertAlmostEqual(check["drift_effect"], 0.4 * math.log(50 / 60), delta=0.01)
 
     def test_pressure_effect_smaller_than_day_to_day_differences_is_not_a_finding(self) -> None:
         order = [("a", 60), ("b", 50), ("c", 60), ("d", 50), ("e", 60), ("f", 50)]
