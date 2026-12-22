@@ -208,6 +208,20 @@ def set_load(conn: psycopg.Connection, bike: str, total_kg: Decimal, now: dateti
     conn.execute("SELECT setup.set_load(%s, %s, NULL, %s)", (bike, total_kg, now))
 
 
+def record_check(conn: psycopg.Connection, bike: str, pressures: dict[str, Decimal],
+                 total_kg: Decimal | None, now: datetime) -> None:
+    """A check before a ride: the tires' pressures and the total mass as ridden, recorded together
+    at ``now`` (all or nothing). They stay separate records (each tire's pressure and the bike's
+    load have their own history); this only saves them in one step. No mass keeps the current one."""
+    if not pressures and total_kg is None:
+        raise ChangeRefused("nothing to record")
+    with conn.transaction():
+        if pressures:
+            set_pressures(conn, bike, pressures, now)
+        if total_kg is not None:
+            set_load(conn, bike, total_kg, now)
+
+
 def remove_sensor(conn: psycopg.Connection, sensor: str, now: datetime) -> None:
     conn.execute("SELECT setup.remove_sensor(%s, %s)", (sensor, now))
 

@@ -238,7 +238,7 @@ Onboarding and offboarding, step by step: `docs/contributors.md`.
 
 ### Garage page
 
-`pipeline/garage/` is a phone-sized page at `hunterandmarykate.org/randosense/garage/` for the changes made at the bike: record tire pressures (the form is filled with the current values, so a pressure check before a ride is one tap), remove the sensor and reinstall it with the same mount, mount a spare tire or wheel, and record the total mass as ridden (rider, bike and what is usually carried, in lb or kg; the power analysis uses it). It shows each bike's current setup and the latest changes. Changes are recorded at the moment they are sent; backdate with the command line.
+`pipeline/garage/` is a phone-sized page at `hunterandmarykate.org/randosense/garage/` for the changes made at the bike: record tire pressures and the total mass as ridden (rider, bike and what is usually carried, in lb or kg; the power analysis uses it) in one step, from a form filled with the current values, so a check before a ride is one tap (they stay separate records with their own histories, saved together at one moment; a blank mass keeps the current one); remove the sensor and reinstall it with the same mount; and mount a spare tire or wheel. It shows each bike's current setup and the latest changes. Changes are recorded at the moment they are sent; backdate with the command line.
 
 - Plain HTML forms, no JavaScript. FastAPI, with its own `pipeline/garage/requirements.txt`.
 - Behind Cloudflare Access, and the app checks the Access token itself (signature, audience, issuer, expiry, allowed email): requests that reach the cluster without going through Access get 403. Form posts must come from the same origin.

@@ -27,6 +27,7 @@ log = logging.getLogger("garage")
 
 TEMPLATE_DIR = Path(__file__).with_name("templates")
 DONE_MESSAGES = {
+    "check": "Pressures and total mass recorded.",
     "pressure": "Pressures recorded.",
     "installed": "Sensor installed.",
     "removed": "Sensor removed.",
@@ -127,25 +128,20 @@ def create_app(
     def index(request: Request) -> Response:
         return page(request)
 
-    @router.post("/pressure")
-    async def pressure(request: Request) -> Response:
+    @router.post("/check")
+    async def check(request: Request) -> Response:
+        """Pressures and total mass in one step. Everything is checked before anything is
+        recorded, so a bad value records nothing; a blank mass keeps the current one."""
         form = await request.form()
         bike = str(form.get("bike", ""))
+        mass = str(form.get("mass", "")).strip()
         try:
             values = {key[4:]: store.parse_psi(str(v)) for key, v in form.items() if key.startswith("psi:")}
+            kg = store.parse_mass(mass, str(form.get("unit", ""))) if mass else None
         except store.ChangeRefused as exc:
             return await run_in_threadpool(page, request, error=str(exc), status=400)
-        return await run_in_threadpool(change, request, "pressure", lambda conn, now: store.set_pressures(conn, bike, values, now))
-
-    @router.post("/load")
-    async def load(request: Request) -> Response:
-        form = await request.form()
-        bike = str(form.get("bike", ""))
-        try:
-            kg = store.parse_mass(str(form.get("mass", "")), str(form.get("unit", "")))
-        except store.ChangeRefused as exc:
-            return await run_in_threadpool(page, request, error=str(exc), status=400)
-        return await run_in_threadpool(change, request, "load", lambda conn, now: store.set_load(conn, bike, kg, now))
+        done = "check" if values and kg is not None else "pressure" if values else "load"
+        return await run_in_threadpool(change, request, done, lambda conn, now: store.record_check(conn, bike, values, kg, now))
 
     @router.post("/sensor/install")
     async def install(request: Request) -> Response:

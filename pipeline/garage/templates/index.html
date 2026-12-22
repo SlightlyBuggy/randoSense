@@ -55,9 +55,9 @@
     <h2>{{ bike.bike }}</h2>
 
     {% set tired = bike.wheels | selectattr("tire") | list %}
-    {% if tired %}
-    <form method="post" action="{{ base }}/pressure">
+    <form method="post" action="{{ base }}/check">
       <input type="hidden" name="bike" value="{{ bike.bike }}">
+      {% if tired %}
       {% for wheel in tired %}
       <div class="row">
         <div class="grow">
@@ -68,28 +68,24 @@
                inputmode="decimal" step="0.5" min="5" max="150" required aria-label="{{ wheel.tire.name }} psi"> psi
       </div>
       {% endfor %}
-      <div class="actions"><button type="submit">Record pressures</button></div>
-      <small>Unchanged values still record a check at this moment.</small>
-    </form>
-    {% else %}
-    <p class="muted">No tires mounted.</p>
-    {% endif %}
+      {% else %}
+      <p class="muted">No tires mounted.</p>
+      {% endif %}
 
-    <h3>Total mass</h3>
-    <form method="post" action="{{ base }}/load">
-      <input type="hidden" name="bike" value="{{ bike.bike }}">
+      <h3>Total mass</h3>
       <div class="row">
         <div class="grow">
           {% if bike.total_kg is not none %}<strong>{{ bike.total_kg | float | round(1) }} kg</strong> ({{ (bike.total_kg | float / 0.45359237) | round | int }} lb)<br>
           <small>since {{ load_since.get(bike.bike) | local }}</small>{% else %}<small>Not recorded yet.</small>{% endif %}
         </div>
-        <input type="number" name="mass" inputmode="decimal" step="0.1" min="20" max="880" required
+        <input type="number" name="mass" inputmode="decimal" step="0.1" min="20" max="880"
                aria-label="{{ bike.bike }} total mass"
                value="{{ ((bike.total_kg | float / 0.45359237) | round(1)) if bike.total_kg is not none else '' }}">
         <select name="unit" aria-label="unit"><option value="lb" selected>lb</option><option value="kg">kg</option></select>
       </div>
-      <div class="actions"><button type="submit">Record total mass</button></div>
-      <small>You, the bike, and what you usually carry, as ridden. Power analysis uses it.</small>
+      <small>You, the bike, and what you usually carry, as ridden. Power analysis uses it. Leave it blank to keep the current mass.</small>
+      <div class="actions"><button type="submit">{{ "Record pressures and mass" if tired else "Record total mass" }}</button></div>
+      <small>Both are recorded at this moment; unchanged values still record a check.</small>
     </form>
 
     <h3>Sensors</h3>

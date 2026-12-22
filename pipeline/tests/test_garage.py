@@ -150,7 +150,7 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(self.client.get("/healthz").text, "ok")
 
     def test_everything_else_needs_an_access_token(self) -> None:
-        for method, path in (("get", f"{BASE}/"), ("post", f"{BASE}/pressure"), ("get", "/docs"),
+        for method, path in (("get", f"{BASE}/"), ("post", f"{BASE}/check"), ("get", "/docs"),
                              ("get", "/openapi.json"), ("get", "/")):
             with self.subTest(path=path):
                 response = getattr(self.client, method)(path, headers=ORIGIN)
@@ -159,7 +159,7 @@ class GuardTests(unittest.TestCase):
     def test_rejects_cross_site_posts(self) -> None:
         for origin in ({}, {"origin": "https://evil.example"}, {"origin": "null"}):
             with self.subTest(origin=origin):
-                response = self.client.post(f"{BASE}/pressure", data={"bike": "dumont", "psi:rear": "60"},
+                response = self.client.post(f"{BASE}/check", data={"bike": "dumont", "psi:rear": "60"},
                                             headers=headers(**origin))
                 self.assertEqual(response.status_code, 403)
 
@@ -205,7 +205,7 @@ class GaragePageTests(DatabaseTestCase):
         self.assertEqual(response.headers["location"], f"{BASE}/")
 
     def test_records_pressures(self) -> None:
-        response = self.post("/pressure", {"bike": "dumont", "psi:fl": "55", "psi:fr": "55", "psi:rear": "60"})
+        response = self.post("/check", {"bike": "dumont", "psi:fl": "55", "psi:fr": "55", "psi:rear": "60"})
         self.assertEqual(response.status_code, 303)
         self.assertEqual(response.headers["location"], f"{BASE}/?done=pressure")
         self.assertEqual((self.current_psi("fl"), self.current_psi("rear")), (55, 60))
@@ -218,19 +218,19 @@ class GaragePageTests(DatabaseTestCase):
     def test_refuses_unlikely_pressures(self) -> None:
         for psi in ("abc", "1", "500", "NaN", "inf", ""):
             with self.subTest(psi=psi):
-                response = self.post("/pressure", {"bike": "dumont", "psi:rear": psi})
+                response = self.post("/check", {"bike": "dumont", "psi:rear": psi})
                 self.assertEqual(response.status_code, 400)
         self.assertEqual(self.current_psi("rear"), 60)
 
     def test_refuses_a_tire_not_on_the_bike(self) -> None:
-        response = self.post("/pressure", {"bike": "dumont", "psi:spare 26": "60"})
+        response = self.post("/check", {"bike": "dumont", "psi:spare 26": "60"})
         self.assertEqual(response.status_code, 400)
         self.assertIn("spare 26 not on dumont", response.text)
         self.assertIsNone(self.current_psi("spare 26"))
 
     def test_shows_database_refusals(self) -> None:
         self.now = ts("2026-12-01T00:00:00")  # same moment as the recorded pressures
-        response = self.post("/pressure", {"bike": "dumont", "psi:rear": "50"})
+        response = self.post("/check", {"bike": "dumont", "psi:rear": "50"})
         self.assertEqual(response.status_code, 400)
         self.assertIn("already has a change", response.text)
 
@@ -275,7 +275,7 @@ class GaragePageTests(DatabaseTestCase):
         self.assertEqual(response.status_code, 400)
 
     def test_records_total_mass_in_pounds_or_kilograms(self) -> None:
-        response = self.post("/load", {"bike": "dumont", "mass": "240", "unit": "lb"})
+        response = self.post("/check", {"bike": "dumont", "mass": "240", "unit": "lb"})
         self.assertEqual(response.status_code, 303)
         self.assertEqual(response.headers["location"], f"{BASE}/?done=load")
         self.assertEqual(self.one("SELECT total_kg FROM setup.bike_load WHERE valid @> %s", self.now), Decimal("108.86"))
@@ -283,16 +283,44 @@ class GaragePageTests(DatabaseTestCase):
         for text in ("Total mass recorded.", "108.9 kg", "(240 lb)", 'value="240.0"', "dumont total mass 108.86 kg"):
             self.assertIn(text, page)
         self.now += timedelta(days=1)
-        self.assertEqual(self.post("/load", {"bike": "dumont", "mass": "110", "unit": "kg"}).status_code, 303)
+        self.assertEqual(self.post("/check", {"bike": "dumont", "mass": "110", "unit": "kg"}).status_code, 303)
         self.assertEqual(self.one("SELECT total_kg FROM setup.bike_load WHERE valid @> %s", self.now), Decimal("110.00"))
         self.assertEqual(self.one("SELECT count(*) FROM setup.bike_load"), 2)  # the earlier mass is kept as history
+
+    def test_records_pressures_and_mass_in_one_step(self) -> None:
+        response = self.post("/check", {"bike": "dumont", "psi:fl": "55", "psi:fr": "55", "psi:rear": "50",
+                                        "mass": "240", "unit": "lb"})
+        self.assertEqual(response.status_code, 303)
+        self.assertEqual(response.headers["location"], f"{BASE}/?done=check")
+        self.assertEqual(self.current_psi("rear"), 50)
+        self.assertEqual(self.one("SELECT total_kg FROM setup.bike_load WHERE valid @> %s", self.now), Decimal("108.86"))
+        # Same moment for both: separate records, one change.
+        self.assertEqual(self.one("SELECT lower(valid) FROM setup.bike_load"), self.now)
+        self.assertIn("Pressures and total mass recorded.",
+                      self.client.get(f"{BASE}/?done=check", headers=headers()).text)
+        # A blank mass keeps the current one and records only the pressures.
+        self.now += timedelta(days=1)
+        response = self.post("/check", {"bike": "dumont", "psi:rear": "60", "mass": "", "unit": "lb"})
+        self.assertEqual(response.headers["location"], f"{BASE}/?done=pressure")
+        self.assertEqual(self.one("SELECT count(*) FROM setup.bike_load"), 1)
+        self.assertEqual(self.current_psi("rear"), 60)
+
+    def test_a_bad_value_records_nothing(self) -> None:
+        for form in ({"psi:rear": "50", "mass": "heavy", "unit": "lb"},
+                     {"psi:rear": "500", "mass": "240", "unit": "lb"},
+                     {"psi:spare 26": "50", "mass": "240", "unit": "lb"}):
+            with self.subTest(form=form):
+                response = self.post("/check", {"bike": "dumont", **form})
+                self.assertEqual(response.status_code, 400)
+        self.assertEqual(self.current_psi("rear"), 60)
+        self.assertEqual(self.one("SELECT count(*) FROM setup.bike_load"), 0)
 
     def test_refuses_unlikely_masses(self) -> None:
         for mass, unit in (("5", "kg"), ("1000", "lb"), ("heavy", "lb"), ("100", "stone")):
             with self.subTest(mass=mass, unit=unit):
-                response = self.post("/load", {"bike": "dumont", "mass": mass, "unit": unit})
+                response = self.post("/check", {"bike": "dumont", "mass": mass, "unit": unit})
                 self.assertEqual(response.status_code, 400)
-        self.assertEqual(self.post("/load", {"bike": "nope", "mass": "100", "unit": "kg"}).status_code, 400)
+        self.assertEqual(self.post("/check", {"bike": "nope", "mass": "100", "unit": "kg"}).status_code, 400)
         self.assertEqual(self.one("SELECT count(*) FROM setup.bike_load"), 0)
 
     def test_escapes_names(self) -> None:
