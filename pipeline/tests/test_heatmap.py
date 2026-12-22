@@ -22,6 +22,8 @@ from pipeline.heatmap import (  # noqa: E402
     load_privacy_rules,
     touches_area,
     offset_right,
+    pass_class,
+    pass_labels,
     roughness_class,
     slice_polyline,
 )
@@ -174,6 +176,12 @@ class GeometryTests(unittest.TestCase):
         )
 
 
+    def test_pass_classes_follow_breaks(self) -> None:
+        self.assertEqual([pass_class(n) for n in (1, 2, 3, 4, 5, 9, 10, 19, 20, 50)],
+                         [0, 1, 2, 2, 3, 3, 4, 4, 5, 5])
+        self.assertEqual(pass_labels(), ["1", "2", "3–4", "5–9", "10–19", "20+"])
+
+
 class BuildMapTests(unittest.TestCase):
     def test_writes_page_with_normalized_segments(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -238,6 +246,9 @@ class BuildMapTests(unittest.TestCase):
             # The 20% pass at 5000 mg is outweighed by the 90% pass at 600 mg.
             self.assertEqual(by_id["10:0:f"]["value_mg"], 600)
             self.assertEqual((by_id["10:0:f"]["passes"], by_id["10:0:f"]["coverage"]), (2, 1.1))
+            # The private map can also colour segments by passes.
+            self.assertEqual(by_id["10:0:f"]["pass_class"], 1)
+            self.assertEqual([c["label"] for c in data["pass_classes"]], pass_labels())
             self.assertFalse(by_id["10:0:f"]["partial"])
             # Only a partial pass: still on the map, marked partial.
             self.assertEqual(by_id["10:3:r"]["value_mg"], 800)
@@ -275,6 +286,8 @@ class BuildMapTests(unittest.TestCase):
             data = json.loads(re.search(r"const DATA = (.*);\n", page).group(1))
             self.assertTrue(data["public"])
             self.assertEqual(data["impacts"], [])
+            # No pass counts in public, so no passes view either.
+            self.assertNotIn("pass_classes", data)
             self.assertEqual({seg["id"] for seg in data["segments"]}, {"10:1:f", "10:3:r"})
             for segment in data["segments"]:
                 self.assertEqual(set(segment), set(PUBLIC_SEGMENT_FIELDS))

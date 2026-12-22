@@ -78,6 +78,11 @@ MIN_MOVING_POINTS = 3
 # its sensor) divided by its mount's motion ratio, 0.813, rounded to 25 mg.
 CLASS_BREAKS_MG = (800, 925, 1100, 1350, 1725)
 CLASS_COLORS = ("#1976d2", "#3b97f3", "#3fc35d", "#fac746", "#f27617", "#e02c2c")
+# The private map's other view: passes per segment and direction. Fixed bounds (1, 2, 3–4, 5–9,
+# 10–19, 20+), so maps stay comparable as rides add up, and one purple, light to dark, so it
+# can't be mistaken for the roughness scale. The lightest step still shows on the gray basemap.
+PASS_BREAKS = (2, 3, 5, 10, 20)
+PASS_COLORS = ("#a78bdb", "#8a66cf", "#6d45bd", "#5530a3", "#3d1d82", "#26105c")
 # Each direction is drawn this far to the right of the way, so both stay visible.
 DIRECTION_OFFSET_M = 4.0
 # The only segment fields a public page carries. A whitelist, so a field added to the private
@@ -345,6 +350,7 @@ def build_segments(
                 "measured_mg": round(math.exp(weighted_median((p["log_value"], p.get("weight", 1.0)) for p in group))),
                 "speed_kmh": round(math.exp(weighted_mean([p["log_speed"] for p in group], weights)) * 3.6, 1),
                 "passes": len(group),
+                "pass_class": pass_class(len(group)),
                 "coverage": round(sum(weights), 2),
                 "activities": sorted({p["activity_id"] for p in group}),
                 "first_pass": min(p["start_timestamp"] for p in group),
@@ -356,6 +362,17 @@ def build_segments(
         )
     segments.sort(key=lambda s: s["value_mg"])
     return segments
+
+
+def pass_class(passes: int) -> int:
+    return sum(passes >= bound for bound in PASS_BREAKS)
+
+
+def pass_labels() -> list[str]:
+    """1, 2, 3–4, ... 20+: whole passes, so each class names the counts it holds."""
+    bounds = (1,) + PASS_BREAKS
+    labels = [str(low) if high - low == 1 else f"{low}–{high - 1}" for low, high in zip(bounds, bounds[1:])]
+    return labels + [f"{PASS_BREAKS[-1]}+"]
 
 
 def class_labels() -> list[str]:
@@ -566,10 +583,37 @@ PAGE = """<!DOCTYPE html>
                   color: inherit; cursor: pointer; text-align: left; }
   .chevron { width: 18px; height: 18px; flex: none; transition: transform 0.15s; }
   #panel.folded .chevron { transform: rotate(180deg); }
-  .scale { margin: 6px 0 2px; }
+  .view { display: flex; margin: 6px 0 0; border: 1px solid #c8c8c8; border-radius: 6px;
+          overflow: hidden; font-size: 12px; }
+  .view label { flex: 1; text-align: center; padding: 3px 0; cursor: pointer; }
+  .view label + label { border-left: 1px solid #c8c8c8; }
+  .view input { position: absolute; opacity: 0; pointer-events: none; }
+  .view label:has(input:checked) { background: #1f1f1f; color: #fff; }
+  .view label:has(input:focus-visible) { outline: 2px solid #1976d2; outline-offset: -2px; }
+  .scale { margin: 10px 0 2px; --thumb: 16px; }
+  @media (pointer: coarse) { .scale { --thumb: 24px; } }
+  .range { position: relative; }
   .bars { display: flex; height: 8px; border-radius: 4px; overflow: hidden; }
-  .bars span { flex: 1; }
-  .ticks { position: relative; height: 14px; font-size: 11px; color: #5c5c5c; }
+  .bars span { flex: 1; transition: opacity 0.1s; }
+  .bars span.out { opacity: 0.2; }
+  /* Two range inputs over the bar, one per end. Each reaches half a thumb past the bar on both
+     sides, so a thumb's centre sits exactly on a class boundary; only the thumbs take input. */
+  .range input { position: absolute; left: calc(var(--thumb) / -2); width: calc(100% + var(--thumb));
+                 top: calc(4px - var(--thumb) / 2); height: var(--thumb); margin: 0; padding: 0;
+                 background: none; -webkit-appearance: none; appearance: none; pointer-events: none; }
+  .range input::-webkit-slider-runnable-track { height: var(--thumb); background: none; }
+  .range input::-moz-range-track { background: none; }
+  .range input::-webkit-slider-thumb { -webkit-appearance: none; pointer-events: auto; cursor: grab;
+    width: var(--thumb); height: var(--thumb); border-radius: 50%; background: #fff;
+    border: 2px solid #1f1f1f; box-sizing: border-box; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3); }
+  .range input::-moz-range-thumb { pointer-events: auto; cursor: grab;
+    width: var(--thumb); height: var(--thumb); border-radius: 50%; background: #fff;
+    border: 2px solid #1f1f1f; box-sizing: border-box; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3); }
+  .range input:focus-visible::-webkit-slider-thumb { outline: 2px solid #1976d2; outline-offset: 1px; }
+  .range input:focus-visible::-moz-range-thumb { outline: 2px solid #1976d2; outline-offset: 1px; }
+  .ticks { position: relative; height: 14px; margin-top: calc(var(--thumb) / 2 - 3px);
+           font-size: 11px; color: #5c5c5c; }
+  .range-text { font-size: 12px; color: #5c5c5c; margin: 2px 0 0; min-height: 17px; }
   .ticks span { position: absolute; top: 1px; transform: translateX(-50%); }
   .ticks .unit { right: 0; transform: none; }
   #panel-body { overflow-y: auto; padding: 4px 12px 12px; border-top: 1px solid #ececec; }
@@ -577,9 +621,17 @@ PAGE = """<!DOCTYPE html>
   .sub { color: #5c5c5c; font-size: 12px; margin: 6px 0 8px; }
   .partial-key { display: flex; align-items: center; gap: 8px; font-size: 12px; margin: 0 0 8px; }
   h2 { font-size: 13px; margin: 12px 0 4px; }
-  ol { padding-left: 20px; margin: 0; }
-  li { margin: 2px 0; cursor: pointer; }
-  li:hover { text-decoration: underline; }
+  /* Share of all segments in each class; classes filtered out are muted. */
+  .bands { display: grid; grid-template-columns: auto 1fr auto; gap: 2px 8px; align-items: center;
+           font-size: 12px; }
+  .band { display: contents; cursor: pointer; }
+  .band > * { transition: opacity 0.1s; }
+  .band.out > * { opacity: 0.3; }
+  .band:hover .band-label { text-decoration: underline; }
+  .band-label { white-space: nowrap; padding: 2px 0; }
+  .band-track { height: 8px; }
+  .band-bar { height: 100%; border-radius: 0 4px 4px 0; min-width: 2px; }
+  .band-pct { text-align: right; }
   .num { font-variant-numeric: tabular-nums; }
   .muted { color: #5c5c5c; }
   .leaflet-tooltip { font: 12px/1.4 system-ui, sans-serif; }
@@ -593,7 +645,7 @@ PAGE = """<!DOCTYPE html>
     #panel-body { padding: 4px 14px 14px; }
     /* Clear of the iPhone's home indicator. */
     #panel { padding-bottom: env(safe-area-inset-bottom, 0px); }
-    li { padding: 4px 0; }
+    .band-label { padding: 5px 0; }
     /* Keep the attribution clear of the sheet. */
     .leaflet-bottom { bottom: var(--panel-height, 0px); }
   }
@@ -610,9 +662,18 @@ PAGE = """<!DOCTYPE html>
       <svg class="chevron" viewBox="0 0 20 20" aria-hidden="true"><path d="M5 12.5l5-5 5 5" fill="none"
         stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
     </button></h1>
-    <div class="scale" aria-label="Colour scale in mg">
-      <div class="bars" id="bars"></div>
+    <div class="view" id="view" role="radiogroup" aria-label="Colour segments by" hidden>
+      <label><input type="radio" name="view" value="roughness" checked> Roughness</label>
+      <label><input type="radio" name="view" value="passes"> Passes</label>
+    </div>
+    <div class="scale" id="scale" aria-label="Colour scale in mg">
+      <div class="range">
+        <div class="bars" id="bars"></div>
+        <input type="range" id="range-low" min="0" step="1" value="0" aria-label="Lowest class shown">
+        <input type="range" id="range-high" min="0" step="1" aria-label="Highest class shown">
+      </div>
       <div class="ticks" id="ticks"></div>
+      <p class="range-text num" id="range-text" aria-live="polite"></p>
     </div>
   </div>
   <div id="panel-body">
@@ -623,8 +684,8 @@ PAGE = """<!DOCTYPE html>
     <label id="impact-toggle"><input type="checkbox" checked> <span class="impact-dot"></span>
     IMU clipped at ±16 g (<span id="impact-count"></span>)</label>
     __LINKS__
-    <h2>Roughest segments</h2>
-    <ol id="roughest"></ol>
+    <h2 id="bands-heading">Segments by roughness</h2>
+    <div class="bands" id="bands" role="list"></div>
   </div>
 </aside>
 <script>
@@ -661,25 +722,48 @@ function fitOptions(extra = {}) {
     : { paddingTopLeft: [r.right + 10, 20], paddingBottomRight: [20, 20], ...extra };
 }
 
+// Two ways to colour the segments: roughness (the default, and the only one on a public page,
+// which carries no pass counts) or passes per segment and direction.
+// Each view keeps its own filter: the classes from low up to (not including) high are shown.
+const VIEWS = {
+  roughness: { classes: DATA.classes, breaks: DATA.breaks, unit: "mg", classOf: s => s.class,
+               heading: "Segments by roughness", key: s => s.value_mg,
+               span: (low, high) => low === null ? `below ${high.toLocaleString()} mg`
+                 : high === null ? `${low.toLocaleString()} mg and up`
+                 : `${low.toLocaleString()}–${high.toLocaleString()} mg` },
+  passes: { classes: DATA.pass_classes, breaks: DATA.pass_breaks, unit: "passes", classOf: s => s.pass_class,
+            heading: "Segments by passes", key: s => s.passes,
+            span: (low, high) => {
+              low = low ?? 1;
+              if (high === null) return `${low}+ passes`;
+              return high - 1 === low ? `${low} pass${low === 1 ? "" : "es"}` : `${low}–${high - 1} passes`;
+            } },
+};
+for (const view of Object.values(VIEWS)) if (view.classes) { view.low = 0; view.high = view.classes.length; }
+let current = "roughness";
 const bars = document.getElementById("bars"), ticks = document.getElementById("ticks");
-DATA.classes.forEach((c, i) => {
-  const bar = document.createElement("span");
-  bar.style.background = c.color;
-  bar.title = `${c.label} mg`;
-  bars.appendChild(bar);
-  if (i > 0) {
-    const tick = document.createElement("span");
-    tick.className = "num";
-    tick.style.left = `${(100 * i) / DATA.classes.length}%`;
-    tick.textContent = DATA.breaks[i - 1].toLocaleString();
-    ticks.appendChild(tick);
-  }
-});
-const unit = document.createElement("span");
-unit.className = "unit";
-unit.textContent = "mg";
-ticks.appendChild(unit);
-if (DATA.segments.some(s => s.partial)) document.getElementById("partial-key").hidden = false;
+function drawScale(view) {
+  bars.replaceChildren(); ticks.replaceChildren();
+  document.getElementById("scale").setAttribute("aria-label", `Colour scale in ${view.unit}`);
+  view.classes.forEach((c, i) => {
+    const bar = document.createElement("span");
+    bar.style.background = c.color;
+    bar.title = `${c.label} ${view.unit}`;
+    bars.appendChild(bar);
+    if (i > 0) {
+      const tick = document.createElement("span");
+      tick.className = "num";
+      tick.style.left = `${(100 * i) / view.classes.length}%`;
+      tick.textContent = view.breaks[i - 1].toLocaleString();
+      ticks.appendChild(tick);
+    }
+  });
+  const unit = document.createElement("span");
+  unit.className = "unit";
+  unit.textContent = view.unit;
+  ticks.appendChild(unit);
+}
+const hasPartial = DATA.segments.some(s => s.partial);
 
 const esc = s => String(s).replace(/[&<>"]/g, ch => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[ch]);
 const describe = s => `<b>${esc(s.name || "Unnamed way")}</b><br>`
@@ -693,6 +777,7 @@ for (const s of DATA.segments) {
   const style = { color: DATA.classes[s.class].color, weight: 4, opacity: 0.95, lineCap: "round",
                   dashArray: s.partial ? "4 7" : null };
   const line = L.polyline(s.pieces, style).addTo(map);
+  line.segment = s;
   line.bindTooltip(describe(s), { sticky: true });
   line.on("mouseover", () => line.setStyle({ weight: 8 }));
   line.on("mouseout", () => line.setStyle({ weight: 4 }));
@@ -714,17 +799,95 @@ if (DATA.public) {
     e.target.checked ? impacts.addTo(map) : impacts.remove();
 }
 
-const list = document.getElementById("roughest");
-for (const s of DATA.segments.slice(-15).reverse()) {
-  const li = document.createElement("li");
-  li.innerHTML = `<span class="num">${s.value_mg.toLocaleString()} mg</span> <span class="muted">${esc(s.name || s.id)}</span>`;
-  li.onclick = () => {
-    if (PHONE.matches) setFolded(true);  // the sheet would cover the segment
-    map.fitBounds(layers[s.id].getBounds(), fitOptions({ maxZoom: 18 }));
-    layers[s.id].openTooltip();
-  };
-  list.appendChild(li);
+const bands = document.getElementById("bands");
+// One row per class: its share of all segments (each direction counts once), whatever the filter.
+function drawBands(view) {
+  bands.replaceChildren();
+  const counts = view.classes.map(() => 0);
+  for (const s of DATA.segments) counts[view.classOf(s)] += 1;
+  const total = DATA.segments.length || 1, most = Math.max(...counts, 1);
+  view.classes.forEach((c, i) => {
+    const pct = (100 * counts[i]) / total;
+    const row = document.createElement("div");
+    row.className = "band";
+    row.setAttribute("role", "listitem");
+    row.title = `${counts[i].toLocaleString()} segments · click to show only these`;
+    row.innerHTML = `<span class="band-label num">${esc(c.label)} ${view.unit}</span>`
+      + `<span class="band-track"><span class="band-bar" style="display:block;width:${(100 * counts[i]) / most}%;`
+      + `background:${c.color}"></span></span>`
+      + `<span class="band-pct num">${pct < 0.5 && counts[i] ? "<1" : Math.round(pct)}%</span>`;
+    // Click a class to show only it; click it again to show every class.
+    row.onclick = () => {
+      const only = view.low === i && view.high === i + 1;
+      [view.low, view.high] = only ? [0, view.classes.length] : [i, i + 1];
+      rangeLow.value = view.low;
+      rangeHigh.value = view.high;
+      applyFilter();
+    };
+    bands.appendChild(row);
+  });
 }
+const rangeLow = document.getElementById("range-low"), rangeHigh = document.getElementById("range-high");
+function showView(name) {
+  current = name;
+  const view = VIEWS[name];
+  drawScale(view);
+  rangeLow.max = rangeHigh.max = view.classes.length;
+  rangeLow.value = view.low;
+  rangeHigh.value = view.high;
+  // Partial passes say how far to trust a roughness value; they don't change a count.
+  document.getElementById("partial-key").hidden = !(hasPartial && name === "roughness");
+  for (const s of DATA.segments) {
+    layers[s.id].setStyle({ color: view.classes[view.classOf(s)].color,
+                            dashArray: s.partial && name === "roughness" ? "4 7" : null });
+  }
+  document.getElementById("bands-heading").textContent = view.heading;
+  drawBands(view);
+  applyFilter();
+}
+function applyFilter() {
+  const view = VIEWS[current], n = view.classes.length;
+  [...bars.children].forEach((bar, i) => bar.classList.toggle("out", i < view.low || i >= view.high));
+  const lowBound = view.low === 0 ? null : view.breaks[view.low - 1];
+  const highBound = view.high === n ? null : view.breaks[view.high - 1];
+  rangeLow.setAttribute("aria-valuetext", lowBound === null ? "lowest" : view.span(lowBound, null));
+  rangeHigh.setAttribute("aria-valuetext", highBound === null ? "highest" : view.span(null, highBound));
+  const shown = DATA.segments.filter(s => view.classOf(s) >= view.low && view.classOf(s) < view.high);
+  const shownIds = new Set(shown.map(s => s.id));
+  for (const s of DATA.segments) {
+    const line = layers[s.id];
+    if (!shownIds.has(s.id)) line.remove();
+    else if (!map.hasLayer(line)) line.addTo(map);
+  }
+  // Highest values drawn last, so they stay on top where directions overlap.
+  const ordered = shown.sort((a, b) => view.key(a) - view.key(b));
+  for (const s of ordered) layers[s.id].bringToFront();
+  impacts.eachLayer(marker => marker.bringToFront());  // the clipping markers sit on top
+  const total = DATA.segments.length.toLocaleString();
+  document.getElementById("range-text").textContent = view.low === 0 && view.high === n
+    ? `All ${total} segments · drag the ends to filter`
+    : `${lowBound === null && highBound === null ? "" : view.span(lowBound, highBound)}: `
+      + `${shown.length.toLocaleString()} of ${total} segments`;
+  [...bands.children].forEach((row, i) => row.classList.toggle("out", i < view.low || i >= view.high));
+}
+// The ends can't cross: at least one class always stays shown.
+rangeLow.oninput = () => {
+  const view = VIEWS[current];
+  view.low = Math.min(Number(rangeLow.value), view.high - 1);
+  rangeLow.value = view.low;
+  applyFilter();
+};
+rangeHigh.oninput = () => {
+  const view = VIEWS[current];
+  view.high = Math.max(Number(rangeHigh.value), view.low + 1);
+  rangeHigh.value = view.high;
+  applyFilter();
+};
+if (!DATA.public && DATA.pass_classes) {
+  document.getElementById("view").hidden = false;
+  for (const input of document.querySelectorAll("#view input")) input.onchange = () => showView(input.value);
+}
+showView("roughness");
 </script>
 </body>
 </html>
@@ -778,6 +941,10 @@ def render_page(
         "reference": reference,
         "classes": [{"color": c, "label": l} for c, l in zip(CLASS_COLORS, class_labels())],
         "breaks": list(CLASS_BREAKS_MG),
+        **({} if public else {
+            "pass_classes": [{"color": c, "label": l} for c, l in zip(PASS_COLORS, pass_labels())],
+            "pass_breaks": list(PASS_BREAKS),
+        }),
         "segments": segments,
         "impacts": [] if public else list(impacts),
     }
