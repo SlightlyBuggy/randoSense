@@ -6,6 +6,7 @@ For each pass p (one ride crossing one segment in one direction):
                        + ln(motion ratio)                        known: where the sensor is mounted
                        + b · ln(speed / reference speed)         fitted
                        + c · (temperature − reference temp)      fitted, once rides allow it
+                       + k · grade                               fitted, from roads ridden both ways
                        + noise
 
 Terms we know (``known_offset``) are measured on the bike, not fitted. Terms we fit
@@ -16,13 +17,21 @@ equation for each segment: the measured value minus every offset, combined over 
 passes with a coverage-weighted median, which shrugs off the odd pothole or bad map match that
 would pull a mean.
 
+The grade term is for effort, not the road: climbing takes more power, and harder pedalling reads
+higher on the same road (more chain tension through the drivetrain), so without it every climb
+reads rougher than the road it is on. ``grade`` is the segment's rise over run in the direction
+ridden, from the elevation profiles. It is constant on a segment, so passes compared within one
+segment cannot show it; ``fit_grade`` fits k from roads ridden both ways instead, after b and c.
+The effect is likely to depend on the bike (its drivetrain), so it is one coefficient for now and
+should be checked again once rides come from another bike.
+
 A future setup term (tires, pressure, load) is one more offset: known if measured, fitted if not.
 This is the provisional stand-in for the gold model in ``docs/DESIGN.md``.
 
 A pass is a dict with ``log_value`` (ln of the measured RMS in mg, as the sensor read it),
 ``log_speed`` (ln m/s), ``temperature_c`` (or None), ``motion_ratio`` (or None when unknown),
-``weight`` (the share of the segment it covered), and ``stroke_id``/``segment_index``/
-``activity_id``.
+``weight`` (the share of the segment it covered), ``grade`` (or None when there is no elevation
+profile), and ``stroke_id``/``segment_index``/``direction``/``activity_id``.
 """
 
 from __future__ import annotations
@@ -31,7 +40,7 @@ import math
 import statistics
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 # DESIGN.md's reference conditions for normalized roughness: 15 mph and 20 °C.
@@ -53,6 +62,11 @@ MIN_TEMPERATURE_SPAN_C = 8.0
 TEMPERATURE_SETTLE_WINDOW_S = 900
 TEMPERATURE_SETTLE_RANGE_C = 1.0
 TEMPERATURE_SETTLE_MAX_S = 1800
+# The grade term enters the model once this many segments have been ridden both ways with a known
+# grade. Grades beyond MAX_GRADE count as MAX_GRADE: on steep descents power cannot drop below
+# coasting, and steep climbs are too few to fit a straight line that far out.
+MIN_GRADE_SEGMENTS = 50
+MAX_GRADE = 0.06
 
 
 @dataclass(frozen=True)
@@ -64,6 +78,7 @@ class ConditionFit:
     pass_count: int
     group_count: int
     temperature_coef: float | None = None  # change in ln RMS per °C
+    grade_coef: float | None = None  # change in ln RMS per unit grade (rise / run), as ridden
 
 
 # --- known terms --------------------------------------------------------------------------------
@@ -92,11 +107,18 @@ def known_offset(p: dict[str, Any]) -> float:
 
 
 def condition_offset(p: dict[str, Any], fit: ConditionFit) -> float:
-    """b · ln(speed / reference) + c · (temperature − reference), for the fitted b and c."""
+    """b · ln(speed / reference) + c · (temperature − reference) + k · grade, for the fitted
+    coefficients (a pass without a grade gets no grade term)."""
     offset = fit.speed_exponent * (p["log_speed"] - math.log(REFERENCE_SPEED_M_S))
     if fit.temperature_coef is not None and p.get("temperature_c") is not None:
         offset += fit.temperature_coef * (p["temperature_c"] - REFERENCE_TEMPERATURE_C)
+    if fit.grade_coef is not None and p.get("grade") is not None:
+        offset += fit.grade_coef * clamped_grade(p["grade"])
     return offset
+
+
+def clamped_grade(grade: float) -> float:
+    return max(-MAX_GRADE, min(MAX_GRADE, grade))
 
 
 def settle_point(readings: Sequence[tuple[float, float]]) -> tuple[float, float | None]:
@@ -134,6 +156,45 @@ def temperature_usable(passes: Sequence[dict[str, Any]]) -> bool:
 
 
 def fit_conditions(passes: Sequence[dict[str, Any]]) -> ConditionFit:
+    """Estimate b (and c, when ``temperature_usable``) from the passes, then k (``fit_grade``)."""
+    fit = fit_speed_temperature(passes)
+    return replace(fit, grade_coef=fit_grade(passes, fit))
+
+
+def fit_grade(passes: Sequence[dict[str, Any]], fit: ConditionFit) -> float | None:
+    """k, from segments ridden both ways: the difference between the two directions' values
+    (each the weighted mean of its passes with b and c taken out) against the difference in their
+    grades, one line through the origin over all such segments, each weighted by its passes
+    (1 / (1/n_forward + 1/n_reverse)). A road's two sides can differ for their own reasons (a
+    root on one side), but over many roads those differences average out while the grade's does
+    not. None with fewer than MIN_GRADE_SEGMENTS such segments."""
+    base = replace(fit, grade_coef=None)
+    sides: dict[tuple[int, int, str], list[dict[str, Any]]] = defaultdict(list)
+    for p in passes:
+        if p.get("grade") is not None and p.get("direction") in ("f", "r"):
+            sides[(p["stroke_id"], p["segment_index"], p["direction"])].append(p)
+    xx = xy = 0.0
+    count = 0
+    for (stroke, index, direction), forward in sides.items():
+        reverse = sides.get((stroke, index, "r"))
+        if direction != "f" or not reverse:
+            continue
+
+        def side(group: Sequence[dict[str, Any]]) -> float:
+            return weighted_mean([pass_roughness_log(p, base) for p in group], [p.get("weight", 1.0) for p in group])
+
+        x = clamped_grade(reverse[0]["grade"]) - clamped_grade(forward[0]["grade"])
+        y = side(reverse) - side(forward)
+        w = 1.0 / (1.0 / len(forward) + 1.0 / len(reverse))
+        xx += w * x * x
+        xy += w * x * y
+        count += 1
+    if count < MIN_GRADE_SEGMENTS or xx <= 1e-12:
+        return None
+    return xy / xx
+
+
+def fit_speed_temperature(passes: Sequence[dict[str, Any]]) -> ConditionFit:
     """Estimate b (and c, when ``temperature_usable``) from the passes.
 
     Passes are compared within one segment in one direction (``segment_key``): comparing passes

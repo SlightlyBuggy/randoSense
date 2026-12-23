@@ -40,6 +40,7 @@ from pathlib import Path
 from typing import Any
 
 from pipeline import contrib
+from pipeline.calibration import Profiles
 from pipeline.network import EARTH_RADIUS_M, Network, polyline_lengths, step_m
 from pipeline.ride_setup import read_ride_setup
 from pipeline.roughness_model import (
@@ -956,6 +957,10 @@ def render_page(
                 " Temperature not corrected (needs passes from at least "
                 f"{MIN_TEMPERATURE_ACTIVITIES} rides spanning {MIN_TEMPERATURE_SPAN_C:.0f} °C)."
             )
+        if fit.grade_coef is not None:
+            reference += " on the level"
+            percent = (math.exp(0.01 * fit.grade_coef) - 1) * 100
+            fit_text += f" Climbing effort {percent:+.1f}% per 1% of grade."
     if uncorrected_count:
         fit_text += (
             f" {uncorrected_count} ride{'s' if uncorrected_count != 1 else ''} not scaled to the"
@@ -995,7 +1000,8 @@ def render_page(
 
 
 def ride_passes(
-    run_directories: Sequence[Path], network_version: str, band: str = DEFAULT_BAND
+    run_directories: Sequence[Path], network_version: str, band: str = DEFAULT_BAND,
+    network_path: Path | None = None,
 ) -> tuple[list[dict[str, Any]], dict[Path, dict[str, Any] | None], list[str]]:
     """The passes the model is fitted from, each run's ride setup, and the rides held back.
 
@@ -1003,7 +1009,8 @@ def ride_passes(
     installation, or the contributor's privacy areas are not marked ready) stay off the map until
     that is fixed. Owner rides with no ride_setup.json (no database configured) are used, with
     their setup unknown; a contributor's ride without one is held, since nothing has checked that
-    their privacy areas are ready. The returned setups cover only the runs used.
+    their privacy areas are ready. The returned setups cover only the runs used. With the network's
+    path, each pass gets its grade from the elevation profiles beside it (``attach_grades``).
     """
     setups = {run: read_ride_setup(run) for run in run_directories}
 
@@ -1015,7 +1022,47 @@ def ride_passes(
     held = sorted((s["activity_id"] if s else run_activity_id(run) or run.name) for run, s in setups.items() if is_held(run, s))
     used = {run: s for run, s in setups.items() if not is_held(run, s)}
     ratios = {run: motion_ratio(s) for run, s in used.items()}
-    return load_passes(list(used), network_version, band, ratios), used, held
+    passes = load_passes(list(used), network_version, band, ratios)
+    if network_path is not None:
+        attach_grades(passes, network_path, network_version)
+    return passes, used, held
+
+
+def attach_grades(passes: Sequence[dict[str, Any]], network_path: Path, network_version: str) -> None:
+    """Set each pass's ``grade``: its segment's rise over run in the direction ridden, from
+    ``elevation.sqlite`` beside the network (end to end over the segment; bridges and tunnels are
+    already straight lines there). Without profiles, or for a stroke without one, it stays None."""
+    elevation_path = network_path.parent / "elevation.sqlite"  # pipeline.elevation
+    if not elevation_path.exists():
+        return
+    connection = sqlite3.connect(f"file:{elevation_path}?mode=ro", uri=True)
+    try:
+        version = dict(connection.execute("SELECT key, value FROM meta"))["network_version"]
+    finally:
+        connection.close()
+    connection = sqlite3.connect(f"file:{network_path}?mode=ro", uri=True)
+    try:
+        strokes = {sid: (length, count) for sid, length, count in
+                   connection.execute("SELECT stroke_id, length_m, segment_count FROM strokes")}
+    finally:
+        connection.close()
+    if version != network_version:
+        raise ValueError("elevation profiles were built for another network version")
+    profiles = Profiles(elevation_path)
+    try:
+        for p in passes:
+            p["grade"] = None
+            length, count = strokes.get(p["stroke_id"], (None, None))
+            if not length or not count:
+                continue
+            step = length / count
+            a = profiles.at(p["stroke_id"], p["segment_index"] * step)
+            b = profiles.at(p["stroke_id"], (p["segment_index"] + 1) * step)
+            if a is not None and b is not None and step > 0:
+                grade = (b - a) / step
+                p["grade"] = grade if p["direction"] == "f" else -grade
+    finally:
+        profiles.close()
 
 
 def build_map(
@@ -1038,7 +1085,7 @@ def build_map(
         version = network.version
     finally:
         network.close()
-    passes, setups, held = ride_passes(run_directories, version, band)
+    passes, setups, held = ride_passes(run_directories, version, band, network_path)
     run_directories = list(setups)
     # Setups of the rides that actually put passes on the map.
     contributing = {p["activity_id"] for p in passes}
@@ -1087,6 +1134,7 @@ def build_map(
         "speed_exponent": fit.speed_exponent,
         "speed_fit": fit.method,
         "temperature_coef": fit.temperature_coef,
+        "grade_coef": fit.grade_coef,
         "impact_count": len(impacts),
         "riders": riders,
     }

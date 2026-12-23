@@ -12,6 +12,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from pipeline.heatmap import (  # noqa: E402
+    attach_grades,
     build_map,
     load_passes,
     PUBLIC_SEGMENT_FIELDS,
@@ -31,6 +32,8 @@ from pipeline.map_match import MATCHED_RECORD_COLUMNS  # noqa: E402
 from pipeline.roughness_model import (  # noqa: E402
     REFERENCE_SPEED_M_S,
     REFERENCE_TEMPERATURE_C,
+    MAX_GRADE,
+    MIN_GRADE_SEGMENTS,
     ConditionFit,
     fit_conditions,
     motion_ratio,
@@ -165,9 +168,70 @@ class ConditionFitTests(unittest.TestCase):
         self.assertEqual(weighted_median([(1, 0.2), (100, 0.9)]), 100)
         self.assertEqual(weighted_median([(5, 0.3)]), 5)
 
+    def test_grade_term_comes_from_roads_ridden_both_ways(self) -> None:
+        # Each road's two sides differ for their own reasons (10% either way), the climbing
+        # side reads 3% higher per 1% of grade, and speed follows ^0.9 within each side.
+        k, passes = 3.0, []
+        for i in range(64):  # every grade once with each kind of side
+            grade = 0.005 * (1 + i % 8)
+            side = 1.1 if (i // 8) % 2 else 1 / 1.1
+            for direction, g, own in (("f", grade, side), ("r", -grade, 1.0)):
+                for factor in (1.0, 1.2):
+                    speed = (4.0 if g > 0 else 7.0) * factor
+                    value = 500 * (1 + i % 5) * own * math.exp(k * g) * speed**0.9
+                    passes.append(dict(make_pass(10, i, direction, speed, value), grade=g))
+        fit = fit_conditions(passes)
+        self.assertAlmostEqual(fit.speed_exponent, 0.9, places=6)
+        self.assertAlmostEqual(fit.grade_coef, k, places=6)
+        # Corrected, a road's two directions differ only by their own sides again.
+        up, down = (pass_roughness_log(p, fit) for p in passes[:3:2])
+        self.assertAlmostEqual(up - down, -math.log(1.1), places=6)
+
+    def test_no_grade_term_with_few_roads_ridden_both_ways(self) -> None:
+        passes = []
+        for i in range(MIN_GRADE_SEGMENTS - 1):
+            for direction, g in (("f", 0.02), ("r", -0.02)):
+                for speed in (4.0, 5.0):
+                    passes.append(dict(make_pass(10, i, direction, speed, 500 * speed * math.exp(3 * g)), grade=g))
+        self.assertIsNone(fit_conditions(passes).grade_coef)
+
+    def test_steep_grades_count_as_the_limit(self) -> None:
+        fit = ConditionFit(0.0, "within-segment", 0, 0, None, 3.0)
+        steep = dict(make_pass(10, 0, "f", REFERENCE_SPEED_M_S, 500), grade=0.15)
+        self.assertAlmostEqual(pass_roughness_log(steep, fit), math.log(500) - 3.0 * MAX_GRADE)
+
     def test_no_fit_from_a_single_pass(self) -> None:
         fit = fit_conditions([make_pass(10, 0, "f", 5.0, 500)])
         self.assertEqual((fit.method, fit.speed_exponent), ("none", 0.0))
+
+
+class GradeTests(unittest.TestCase):
+    def test_grades_come_from_the_profiles_in_the_direction_ridden(self) -> None:
+        import sqlite3
+        from array import array
+
+        with tempfile.TemporaryDirectory() as tmp:
+            network = Path(tmp) / "network.sqlite"
+            con = sqlite3.connect(network)
+            con.execute("CREATE TABLE strokes (stroke_id INTEGER, length_m REAL, segment_count INTEGER)")
+            con.execute("INSERT INTO strokes VALUES (7, 200, 2)")
+            con.commit(); con.close()
+            con = sqlite3.connect(Path(tmp) / "elevation.sqlite")
+            con.execute("CREATE TABLE meta (key TEXT, value TEXT)")
+            con.execute("INSERT INTO meta VALUES ('network_version', 'v1')")
+            con.execute("CREATE TABLE profiles (stroke_id INTEGER, spacing_m REAL, elevation BLOB)")
+            # 0 m to 100 m climbs 3 m; 100 m to 200 m is level.
+            con.execute("INSERT INTO profiles VALUES (7, 50, ?)", (array("f", [0, 1.5, 3, 3, 3]).tobytes(),))
+            con.commit(); con.close()
+            passes = [make_pass(7, 0, "f", 5, 500), make_pass(7, 0, "r", 5, 500),
+                      make_pass(7, 1, "f", 5, 500), make_pass(8, 0, "f", 5, 500)]
+            attach_grades(passes, network, "v1")
+            self.assertAlmostEqual(passes[0]["grade"], 0.03, places=6)
+            self.assertAlmostEqual(passes[1]["grade"], -0.03, places=6)
+            self.assertAlmostEqual(passes[2]["grade"], 0.0, places=6)
+            self.assertIsNone(passes[3]["grade"])
+            with self.assertRaises(ValueError):
+                attach_grades(passes, network, "v2")
 
 
 class GeometryTests(unittest.TestCase):

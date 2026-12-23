@@ -37,6 +37,8 @@ from typing import Any
 
 from pipeline.heatmap import DEFAULT_BAND, ride_contributor, ride_passes, run_activity_id
 from pipeline.roughness_model import (
+    MAX_GRADE,
+    MIN_GRADE_SEGMENTS,
     MIN_TEMPERATURE_ACTIVITIES,
     MIN_TEMPERATURE_SPAN_C,
     REFERENCE_SPEED_M_S,
@@ -77,8 +79,9 @@ def rounded(value: float | None, digits: int = 4) -> float | None:
 
 
 def leave_one_out(passes: Sequence[dict[str, Any]]) -> dict[str, list[float]]:
-    """b and c fitted with each ride left out in turn (c only where it could still be fitted)."""
-    speed, temperature = [], []
+    """b, c and k fitted with each ride left out in turn (c and k only where they could still be
+    fitted)."""
+    speed, temperature, grade = [], [], []
     for activity in sorted({p["activity_id"] for p in passes}):
         fit = fit_conditions([p for p in passes if p["activity_id"] != activity])
         if fit.method == "none":
@@ -86,7 +89,9 @@ def leave_one_out(passes: Sequence[dict[str, Any]]) -> dict[str, list[float]]:
         speed.append(fit.speed_exponent)
         if fit.temperature_coef is not None:
             temperature.append(fit.temperature_coef)
-    return {"speed": speed, "temperature": temperature}
+        if fit.grade_coef is not None:
+            grade.append(fit.grade_coef)
+    return {"speed": speed, "temperature": temperature, "grade": grade}
 
 
 def deviation_rows(passes: Sequence[dict[str, Any]], fit: ConditionFit) -> list[dict[str, Any]]:
@@ -389,9 +394,13 @@ def summarize(passes: Sequence[dict[str, Any]], setups: dict[Path, dict[str, Any
             "temperature_coef": rounded(fit.temperature_coef, 6),
             "temperature_coef_range": ([rounded(min(spread["temperature"]), 6), rounded(max(spread["temperature"]), 6)]
                                        if spread["temperature"] else None),
+            "grade_coef": rounded(fit.grade_coef, 5),
+            "grade_coef_range": ([rounded(min(spread["grade"]), 5), rounded(max(spread["grade"]), 5)]
+                                 if spread["grade"] else None),
         },
         "reference": {"speed_m_s": REFERENCE_SPEED_M_S, "speed_mph": round(REFERENCE_SPEED_M_S * MPH_PER_M_S, 1),
                       "temperature_c": REFERENCE_TEMPERATURE_C},
+        "grade_rule": {"segments": MIN_GRADE_SEGMENTS, "max_grade": MAX_GRADE},
         "temperature_rule": {"rides": MIN_TEMPERATURE_ACTIVITIES, "span_c": MIN_TEMPERATURE_SPAN_C,
                              "observed_span_c": round(max(temperatures) - min(temperatures), 1) if temperatures else None},
         "speed_bins": [{k: rounded(v) if isinstance(v, float) else v for k, v in b.items()} for b in speed_bins(rows, fit)] if rows else [],
@@ -616,6 +625,14 @@ def render_page(data: dict[str, Any]) -> str:
         else:
             temp_value = f"{temperature_effect(c)} per 10 °C colder"
             temp_note = spread[:1].upper() + spread[1:]
+    k, k_range = fit.get("grade_coef"), fit.get("grade_coef_range")
+    if k is None:
+        grade_value = "Not fitted yet"
+        grade_note = f"Needs at least {data['grade_rule']['segments']} segments ridden both ways."
+    else:
+        grade_value = f"{pct(0.01 * k)} vibration amplitude"
+        grade_note = (f"Leaving out any one ride, {pct(0.01 * min(k_range))} to {pct(0.01 * max(k_range))}. "
+                      if k_range else "") + "Effort, not the road: corrected on the map."
     speed_note = (f"Exponent b = {b:.2f}; leaving out any one ride, {min(b_range):.2f} to {max(b_range):.2f}."
                   if b_range else f"Exponent b = {b:.2f}.")
     known = [p for p in data["pressures"] if p["psi"] is not None]
@@ -644,7 +661,7 @@ def render_page(data: dict[str, Any]) -> str:
   h2 {{ font-size: 1.1rem; margin: 32px 0 8px; }}
   p {{ margin: 8px 0; }}
   .muted {{ color: var(--muted); font-size: 0.9rem; }}
-  .tiles {{ display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin: 16px 0; }}
+  .tiles {{ display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; margin: 16px 0; }}
   .tile {{ border: 1px solid var(--grid); border-radius: 8px; padding: 12px 14px; }}
   .tile .label {{ color: var(--muted); font-size: 0.85rem; }}
   .tile .value {{ font-size: 1.35rem; font-weight: 600; margin: 2px 0; }}
@@ -708,6 +725,8 @@ def render_page(data: dict[str, Any]) -> str:
       <div class="note">{html.escape(speed_note)}</div></div>
     <div class="tile"><div class="label">Temperature</div><div class="value">{html.escape(temp_value)}</div>
       <div class="note">{html.escape(temp_note)}</div></div>
+    <div class="tile"><div class="label">1% steeper climb</div><div class="value">{html.escape(grade_value)}</div>
+      <div class="note">{html.escape(grade_note)}</div></div>
     <div class="tile"><div class="label">Tire pressure</div><div class="value">{html.escape(pressure_value_tile)}</div>
       <div class="note">Rides so far: {html.escape(pressure_value)}. {html.escape(pressure_note)}</div></div>
   </div>
@@ -715,11 +734,12 @@ def render_page(data: dict[str, Any]) -> str:
     <h2>The model</h2>
     <div class="equation"><span>ln(<i>RMS</i>) =</span> <span>ln(<i>roughness</i><sub>segment</sub>)</span>
       <span>+ ln(<i>motion ratio</i>)</span> <span>+ <i>b</i> · ln(<i>speed</i> / {ref['speed_mph']:g} mph)</span>
-      <span>+ <i>c</i> · (<i>temperature</i> − {ref['temperature_c']:g} °C)</span> <span>+ <i>noise</i></span></div>
+      <span>+ <i>c</i> · (<i>temperature</i> − {ref['temperature_c']:g} °C)</span> <span>+ <i>k</i> · <i>grade</i></span>
+      <span>+ <i>noise</i></span></div>
     <p class="muted">Vibration multiplies rather than adds: going faster or riding in the cold scales the reading by a
       percentage, whatever the road. In logarithms those factors become terms that add, so one linear fit finds
       them all, and a segment's roughness is what is left after the others are taken out. The map shows roughness
-      at {ref['speed_mph']:g} mph and {ref['temperature_c']:g} °C.</p>
+      at {ref['speed_mph']:g} mph and {ref['temperature_c']:g} °C on the level.</p>
 
     <h2>Speed</h2>
     <p>Each pass is compared with the other passes over the same segment, so the road itself cancels out. Passes are
@@ -736,6 +756,14 @@ def render_page(data: dict[str, Any]) -> str:
       rides span at least {rule['span_c']:.0f} °C.</p>
     <figure>{temperature_chart(data)}</figure>
     <details><summary>Table</summary><table><tr><th>Temperature</th><th>Ride</th><th>Vibration</th><th>Passes</th></tr>{ride_rows}</table></details>
+
+    <h2>Climbing</h2>
+    <p>Pedalling harder reads higher on the same road, likely the drivetrain under more chain tension, and climbs
+      take more power, so a climb reads higher than the road it is on. The grade term takes that out. Grade is the
+      same on every pass of a segment, so it shows only between the two directions of a road: over many roads ridden
+      both ways, the climbing direction reads higher by an amount that grows with the grade. Grades beyond
+      {100 * data['grade_rule']['max_grade']:g}% count as {100 * data['grade_rule']['max_grade']:g}%. The effect
+      probably depends on the bike, so it will be checked again once rides come from another one.</p>
 
     <h2>Tire pressure</h2>
     <p>Pressure is recorded for every ride, from a phone page at the bike. It will become a term in the model once
@@ -770,8 +798,8 @@ for (const el of document.querySelectorAll(".pt")) {{
 
 
 def build_model_page(run_directories: Sequence[Path], network_version: str, output: Path,
-                     band: str = DEFAULT_BAND) -> dict[str, Any]:
-    passes, setups, _held = ride_passes(run_directories, network_version, band)
+                     band: str = DEFAULT_BAND, network_path: Path | None = None) -> dict[str, Any]:
+    passes, setups, _held = ride_passes(run_directories, network_version, band, network_path)
     data = summarize(passes, setups)
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(render_page(data), encoding="utf-8")

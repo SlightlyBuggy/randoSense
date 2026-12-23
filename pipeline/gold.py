@@ -188,12 +188,12 @@ def build(
             f"{', '.join(calibrated['candidates']) or 'none'}"
             + (f" (ready: {', '.join(calibrated['ready'])})" if calibrated["ready"] else ""))
     model_path = public_page.parent / model_page.PAGE_NAME
-    model = model_page.build_model_page(runs, version, model_path)
+    model = model_page.build_model_page(runs, version, model_path, network_path=network_path)
     log(f"model page: speed exponent {model['fit']['speed_exponent']}, "
-        f"temperature {model['fit']['temperature_coef']} per °C")
+        f"temperature {model['fit']['temperature_coef']} per °C, grade {model['fit']['grade_coef']}")
     manifest = {**built, "built_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 "private": {k: private[k] for k in ("segment_count", "pass_count", "held_activity_ids",
-                                                    "setup_count", "speed_exponent", "temperature_coef")},
+                                                    "setup_count", "speed_exponent", "temperature_coef", "grade_coef")},
                 "public_segment_count": public["segment_count"], "dips": review, "calibration": calibrated}
     if derived_bucket is not None:
         derived.push_files(derived_bucket, [(gold_dir / PRIVATE_MAP, GOLD + PRIVATE_MAP),
