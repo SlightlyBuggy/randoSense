@@ -35,6 +35,7 @@ from array import array
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -50,6 +51,7 @@ from pipeline.roughness_model import (
     fit_conditions,
     motion_ratio,
     segment_roughness,
+    settle_point,
     weighted_mean,
     weighted_median,
 )
@@ -113,6 +115,7 @@ def load_passes(
     passes = []
     for run_directory in run_directories:
         ratio = (motion_ratios or {}).get(run_directory)
+        settled_at, settled_value = temperature_settling(run_directory)
         with (run_directory / "segment_passes.csv").open(newline="", encoding="utf-8") as handle:
             for row in csv.DictReader(handle):
                 if row["network_version"] != network_version:
@@ -150,9 +153,36 @@ def load_passes(
                             if row.get("covered_from_m") and row.get("covered_to_m")
                             else None
                         ),
+                        "temperature_settled": True,
                     }
                 )
+                pass_ = passes[-1]
+                if pass_["temperature_c"] is not None and timestamp_s(row["start_timestamp"]) < settled_at:
+                    # Before the Edge reached the outside air: kept out of the temperature fit,
+                    # and corrected with the settled reading instead of its own.
+                    pass_["temperature_settled"] = False
+                    if settled_value is not None:
+                        pass_["temperature_c"] = settled_value
     return passes
+
+
+def timestamp_s(text: str) -> float:
+    return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+
+
+def temperature_settling(run_directory: Path) -> tuple[float, float | None]:
+    """When the ride's temperature settled (seconds since the epoch) and the settled value, from
+    its ``silver_records.csv`` (``roughness_model.settle_point``). Without the file, every reading
+    counts as settled."""
+    path = run_directory / "silver_records.csv"
+    if not path.exists():
+        return -math.inf, None
+    readings = []
+    with path.open(newline="", encoding="utf-8") as handle:
+        for row in csv.DictReader(handle):
+            if row.get("temperature_c") not in (None, ""):
+                readings.append((timestamp_s(row["timestamp"]), float(row["temperature_c"])))
+    return settle_point(readings)
 
 
 def run_activity_id(run_directory: Path) -> str | None:
@@ -912,8 +942,8 @@ def render_page(
         fit_text = "Speed not corrected (too few passes)."
     else:
         basis = (
-            f"{fit.group_count} locations ridden more than once"
-            if fit.method == "within-location"
+            f"{fit.group_count} segments ridden more than once in the same direction"
+            if fit.method == "within-segment"
             else f"{fit.pass_count} passes, pooled"
         )
         fit_text = f"Speed exponent {fit.speed_exponent:.2f} ({basis})."

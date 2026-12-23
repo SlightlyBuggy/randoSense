@@ -28,6 +28,7 @@ A pass is a dict with ``log_value`` (ln of the measured RMS in mg, as the sensor
 from __future__ import annotations
 
 import math
+import statistics
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
@@ -36,14 +37,22 @@ from typing import Any
 # DESIGN.md's reference conditions for normalized roughness: 15 mph and 20 °C.
 REFERENCE_SPEED_M_S = 6.7056
 REFERENCE_TEMPERATURE_C = 20.0
-# The coefficients are fitted within segments ridden more than once (either direction) when there
-# are at least this many; otherwise they fall back to a pooled fit across all passes.
+# The coefficients are fitted within segments ridden more than once in the same direction when
+# there are at least this many; otherwise they fall back to a pooled fit across all passes.
 MIN_WITHIN_GROUPS = 10
 # Temperature (the Edge's reading) enters the fit only once the passes come from enough rides
 # over a wide enough range. With fewer, a temperature term would just absorb whatever else
 # differed between the days.
 MIN_TEMPERATURE_ACTIVITIES = 3
 MIN_TEMPERATURE_SPAN_C = 8.0
+# The Edge starts a ride at the temperature it was kept at (a shed, a car) and takes several
+# minutes to reach the outside air. Its reading counts as settled from the first moment it stays
+# within TEMPERATURE_SETTLE_RANGE_C for the next TEMPERATURE_SETTLE_WINDOW_S (it reports whole
+# degrees, so 1 °C is one step), and from TEMPERATURE_SETTLE_MAX_S at the latest. On the rides
+# through Dec 22 it settled within 10 minutes, to within 1 °C of its reading half an hour in.
+TEMPERATURE_SETTLE_WINDOW_S = 900
+TEMPERATURE_SETTLE_RANGE_C = 1.0
+TEMPERATURE_SETTLE_MAX_S = 1800
 
 
 @dataclass(frozen=True)
@@ -51,7 +60,7 @@ class ConditionFit:
     """The fitted coefficients: b (speed) and c (temperature, or None when not fitted)."""
 
     speed_exponent: float
-    method: str  # "within-location", "pooled", or "none"
+    method: str  # "within-segment", "pooled", or "none"
     pass_count: int
     group_count: int
     temperature_coef: float | None = None  # change in ln RMS per °C
@@ -90,8 +99,34 @@ def condition_offset(p: dict[str, Any], fit: ConditionFit) -> float:
     return offset
 
 
+def settle_point(readings: Sequence[tuple[float, float]]) -> tuple[float, float | None]:
+    """When a ride's temperature readings ((seconds, °C), in time order) settle, and the settled
+    value (their median over the settling window). Passes that start earlier get that value in
+    place of their own. A ride that never settles settles at TEMPERATURE_SETTLE_MAX_S, with the
+    median of the window after it; one too short to tell settles never (infinity, no value)."""
+    if not readings:
+        return math.inf, None
+    t0, end = readings[0][0], readings[-1][0]
+    for i, (t, _) in enumerate(readings):
+        if t - t0 > TEMPERATURE_SETTLE_MAX_S or end < t + TEMPERATURE_SETTLE_WINDOW_S:
+            break
+        window = [v for when, v in readings[i:] if when <= t + TEMPERATURE_SETTLE_WINDOW_S]
+        if max(window) - min(window) <= TEMPERATURE_SETTLE_RANGE_C:
+            return t, statistics.median(window)
+    cap = t0 + TEMPERATURE_SETTLE_MAX_S
+    after = [v for when, v in readings if cap <= when <= cap + TEMPERATURE_SETTLE_WINDOW_S]
+    return (cap, statistics.median(after)) if after else (math.inf, None)
+
+
+def has_settled_temperature(p: dict[str, Any]) -> bool:
+    """Whether a pass's temperature can take part in the temperature fit: it has one, and it was
+    read after the Edge had settled (passes before that carry the settled value, for the
+    correction only)."""
+    return p.get("temperature_c") is not None and p.get("temperature_settled", True)
+
+
 def temperature_usable(passes: Sequence[dict[str, Any]]) -> bool:
-    with_temperature = [p for p in passes if p.get("temperature_c") is not None]
+    with_temperature = [p for p in passes if has_settled_temperature(p)]
     if len({p["activity_id"] for p in with_temperature}) < MIN_TEMPERATURE_ACTIVITIES:
         return False
     temperatures = [p["temperature_c"] for p in with_temperature]
@@ -101,33 +136,42 @@ def temperature_usable(passes: Sequence[dict[str, Any]]) -> bool:
 def fit_conditions(passes: Sequence[dict[str, Any]]) -> ConditionFit:
     """Estimate b (and c, when ``temperature_usable``) from the passes.
 
-    A location is a segment regardless of direction, so out-and-back rides pair up. Comparing
-    passes at the same place keeps rough roads that happen to be ridden slowly from biasing b;
-    with too few repeated locations, it falls back to one pooled regression. When temperature is
-    fitted, only passes with a temperature take part.
+    Passes are compared within one segment in one direction (``segment_key``): comparing passes
+    at the same place keeps rough roads that happen to be ridden slowly from biasing b. The two
+    directions of a road are kept apart: each is ridden on its own side, which can be rougher or
+    smoother than the other (roots or potholes on one side of a trail), and on a hill they are
+    ridden at very different speeds for reasons beyond speed (the climb reads higher than its
+    speed explains), which would otherwise flatten b. With too few repeated segments, it falls
+    back to one pooled regression. When temperature is fitted, only passes with a settled
+    temperature take part (``has_settled_temperature``).
     """
     use_temperature = temperature_usable(passes)
     if use_temperature:
-        passes = [p for p in passes if p.get("temperature_c") is not None]
+        passes = [p for p in passes if has_settled_temperature(p)]
 
     def result(coefs: list[float], method: str, pass_count: int, group_count: int) -> ConditionFit:
         coef = coefs[1] if use_temperature else None
         return ConditionFit(coefs[0], method, pass_count, group_count, coef)
 
-    locations: dict[tuple[int, int], list[dict[str, Any]]] = defaultdict(list)
+    segments: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for p in passes:
-        locations[(p["stroke_id"], p["segment_index"])].append(p)
-    repeated = [group for group in locations.values() if len(group) >= 2]
+        segments[segment_key(p)].append(p)
+    repeated = [group for group in segments.values() if len(group) >= 2]
     if len(repeated) >= MIN_WITHIN_GROUPS:
         rows = [row for group in repeated for row in within_segment_deviations(group, use_temperature)]
         coefs = _least_squares(rows)
         if coefs is not None:
-            return result(coefs, "within-location", len(rows), len(repeated))
+            return result(coefs, "within-segment", len(rows), len(repeated))
     if len(passes) >= 2:
         coefs = _least_squares(within_segment_deviations(passes, use_temperature))
         if coefs is not None:
             return result(coefs, "pooled", len(passes), 0)
     return ConditionFit(0.0, "none", len(passes), 0)
+
+
+def segment_key(p: dict[str, Any]) -> str:
+    """The group passes are compared within: one segment in one direction (its segment ID)."""
+    return p.get("segment_id") or f'{p["stroke_id"]}:{p["segment_index"]}:{p.get("direction", "")}'
 
 
 def within_segment_deviations(group: Sequence[dict[str, Any]], use_temperature: bool):

@@ -35,6 +35,7 @@ from pipeline.roughness_model import (  # noqa: E402
     fit_conditions,
     motion_ratio,
     pass_roughness_log,
+    settle_point,
     weighted_median,
 )
 from pipeline.network import Network, build_network  # noqa: E402
@@ -65,20 +66,34 @@ def make_pass(
 
 
 class ConditionFitTests(unittest.TestCase):
-    def test_within_location_fit_ignores_rough_slow_confounding(self) -> None:
-        # Each location's roughness differs, and rougher places are ridden slower; within a
-        # location the value follows speed^0.7. A pooled fit would be pulled well below 0.7.
+    def test_within_segment_fit_ignores_rough_slow_confounding(self) -> None:
+        # Each segment's roughness differs, and rougher ones are ridden slower; within a segment
+        # the value follows speed^0.7. A pooled fit would be pulled well below 0.7.
         passes = []
         for i in range(12):
             roughness = 300 * (1 + i)
             base_speed = 8.0 - 0.4 * i
-            for direction, factor in (("f", 1.0), ("r", 1.3)):
+            for factor in (1.0, 1.3):
                 speed = base_speed * factor
-                passes.append(make_pass(10, i, direction, speed, roughness * speed**0.7))
+                passes.append(make_pass(10, i, "f", speed, roughness * speed**0.7))
         fit = fit_conditions(passes)
-        self.assertEqual(fit.method, "within-location")
+        self.assertEqual(fit.method, "within-segment")
         self.assertEqual(fit.group_count, 12)
         self.assertAlmostEqual(fit.speed_exponent, 0.7, places=6)
+
+    def test_directions_are_not_compared_with_each_other(self) -> None:
+        # A hill: each direction follows speed^0.9 within itself, but the climb (f) is ridden at
+        # half the descent's speed and reads 1.3 times higher than speed alone explains. Pairing
+        # the directions would blame that on speed and flatten the exponent.
+        passes = []
+        for i in range(12):
+            for direction, base, extra in (("f", 3.0, 1.3), ("r", 6.0, 1.0)):
+                for factor in (1.0, 1.2):
+                    speed = base * factor
+                    passes.append(make_pass(10, i, direction, speed, 500 * (1 + i) * extra * speed**0.9))
+        fit = fit_conditions(passes)
+        self.assertEqual(fit.group_count, 24)
+        self.assertAlmostEqual(fit.speed_exponent, 0.9, places=6)
 
     def test_known_offsets_come_out_before_the_fit(self) -> None:
         # Two mounts on the same 12 locations: the second sees 0.8 of the axle's travel and is
@@ -107,7 +122,7 @@ class ConditionFitTests(unittest.TestCase):
                 value = 400 * (1 + i) * speed**0.8 * math.exp(-0.01 * temperature)
                 passes.append(make_pass(10, i, "f", speed, value, temperature, ride))
         fit = fit_conditions(passes)
-        self.assertEqual(fit.method, "within-location")
+        self.assertEqual(fit.method, "within-segment")
         self.assertAlmostEqual(fit.speed_exponent, 0.8, places=6)
         self.assertAlmostEqual(fit.temperature_coef, -0.01, places=6)
         moved = pass_roughness_log(passes[0], fit)
@@ -180,6 +195,64 @@ class GeometryTests(unittest.TestCase):
         self.assertEqual([pass_class(n) for n in (1, 2, 3, 4, 5, 9, 10, 19, 20, 50)],
                          [0, 1, 2, 2, 3, 3, 4, 4, 5, 5])
         self.assertEqual(pass_labels(), ["1", "2", "3–4", "5–9", "10–19", "20+"])
+
+
+class TemperatureSettlingTests(unittest.TestCase):
+    @staticmethod
+    def minutes(*pairs: tuple[float, float]) -> list[tuple[float, float]]:
+        """Readings every 10 s from (minute, °C) breakpoints, holding each value until the next."""
+        readings, t = [], 0.0
+        for (start, value), (end, _) in zip(pairs, pairs[1:]):
+            while t < end * 60:
+                readings.append((t, value))
+                t += 10
+        return readings
+
+    def test_a_warm_start_settles_once_the_reading_holds(self) -> None:
+        # Out of a warm shed: 22 °C falling a degree every 2 minutes, then 18 for the rest.
+        readings = self.minutes((0, 22), (2, 21), (4, 20), (6, 19), (8, 18), (90, 18))
+        at, value = settle_point(readings)
+        # 19 then 18 stays within 1 °C, so it settles as the reading reaches 19.
+        self.assertEqual(at, 6 * 60)
+        self.assertEqual(value, 18)
+
+    def test_a_steady_ride_is_settled_from_the_start(self) -> None:
+        self.assertEqual(settle_point(self.minutes((0, 6), (60, 6))), (0.0, 6))
+
+    def test_a_reading_that_never_holds_settles_at_the_cap(self) -> None:
+        # Falling a degree every 4 minutes for an hour: never 1 °C over 15 minutes.
+        steps = [(4 * i, 30 - i) for i in range(16)] + [(70, 14)]
+        at, value = settle_point(self.minutes(*steps))
+        self.assertEqual(at, 1800)
+        self.assertEqual(value, 21)  # the median of minutes 30-45
+
+    def test_a_ride_too_short_to_tell_never_settles(self) -> None:
+        self.assertEqual(settle_point(self.minutes((0, 22), (5, 18), (10, 18))), (math.inf, None))
+        self.assertEqual(settle_point([]), (math.inf, None))
+
+    def test_passes_before_the_edge_settles_carry_the_settled_reading(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            run = Path(temp_dir)
+            base = dict.fromkeys(PASS_COLUMNS, "")
+            rows = []
+            for minute, temperature in ((1, 21.5), (20, 18.0)):
+                rows.append(dict(base, network_version="v", activity_id="ride", segment_id=f"1:{minute}:f",
+                                 stroke_id=1, segment_index=minute, direction="f",
+                                 start_timestamp=f"2026-12-10T20:{minute:02d}:00Z", moving_point_count=8,
+                                 segment_coverage=1.0, mean_log_speed=1.6, mean_temperature_c=temperature,
+                                 median_log_vib_rms_g=-0.5))
+            with (run / "segment_passes.csv").open("w", newline="", encoding="utf-8") as out:
+                writer = csv.DictWriter(out, fieldnames=PASS_COLUMNS)
+                writer.writeheader()
+                writer.writerows(rows)
+            with (run / "silver_records.csv").open("w", newline="", encoding="utf-8") as out:
+                out.write("timestamp,temperature_c\n")
+                for second in range(0, 40 * 60, 10):
+                    value = 22 - second // 120 if second < 8 * 60 else 18
+                    out.write(f"2026-12-10T20:{second // 60:02d}:{second % 60:02d}Z,{value}\n")
+            warm, settled = load_passes([run], "v")
+            self.assertEqual((warm["temperature_c"], warm["temperature_settled"]), (18, False))
+            self.assertEqual((settled["temperature_c"], settled["temperature_settled"]), (18.0, True))
 
 
 class BuildMapTests(unittest.TestCase):

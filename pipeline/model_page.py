@@ -44,7 +44,9 @@ from pipeline.roughness_model import (
     ConditionFit,
     _least_squares,
     fit_conditions,
+    has_settled_temperature,
     known_offset,
+    segment_key,
     temperature_usable,
     weighted_mean,
     within_segment_deviations,
@@ -52,6 +54,10 @@ from pipeline.roughness_model import (
 
 PAGE_NAME = "model.html"
 SPEED_BINS = 10
+# The temperature chart and rule take one point per hour of each ride, so a long ride whose
+# temperature swings counts more than once; a stretch with fewer passes joins the hour before.
+TEMPERATURE_BLOCK_S = 3600
+MIN_BLOCK_PASSES = 20
 # A pressure term needs several rides at each of at least two pressures: with one ride at a
 # pressure, that ride's day-to-day difference would pass for the pressure's effect. It also needs
 # the pressures to alternate in time: with every ride at one pressure before every ride at the
@@ -88,19 +94,19 @@ def deviation_rows(passes: Sequence[dict[str, Any]], fit: ConditionFit) -> list[
     difference from the other passes there (ln speed, °C, ln vibration), with its ride."""
     use_temperature = fit.temperature_coef is not None
     if use_temperature:
-        passes = [p for p in passes if p.get("temperature_c") is not None]
-    locations: dict[tuple[int, int], list[dict[str, Any]]] = defaultdict(list)
+        passes = [p for p in passes if has_settled_temperature(p)]
+    segments: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for p in passes:
-        locations[(p["stroke_id"], p["segment_index"])].append(p)
+        segments[segment_key(p)].append(p)
     rows = []
-    for group in locations.values():
+    for group in segments.values():
         if len(group) < 2:
             continue
         for p, (x, y, weight) in zip(group, within_segment_deviations(group, use_temperature)):
             rows.append({"activity_id": p["activity_id"], "speed": x[0],
                          "temperature": x[1] if use_temperature else 0.0, "vibration": y,
                          "weight": weight, "temperature_c": p.get("temperature_c"),
-                         "log_speed": p["log_speed"]})
+                         "log_speed": p["log_speed"], "start_timestamp": p.get("start_timestamp")})
     return rows
 
 
@@ -123,25 +129,42 @@ def speed_bins(rows: Sequence[dict[str, Any]], fit: ConditionFit) -> list[dict[s
     return bins
 
 
-def ride_points(rows: Sequence[dict[str, Any]], fit: ConditionFit) -> list[dict[str, float]]:
-    """One point per ride: its temperature, and how much higher or lower it read (ln) than other
-    rides at the same spots once speed is accounted for. The spread between rides is what the
-    temperature coefficient has to explain."""
-    by_ride: dict[str, list[dict[str, Any]]] = defaultdict(list)
+def temperature_points(rows: Sequence[dict[str, Any]], fit: ConditionFit, starts: dict[str, str]) -> list[dict[str, float]]:
+    """One point per hour of each ride (TEMPERATURE_BLOCK_S from its start; a stretch with fewer
+    than MIN_BLOCK_PASSES passes joins the hour before it): its temperature, and how much higher or
+    lower it read (ln) than other passes at the same spots once speed is accounted for. Temperature
+    changes along a ride as well as between days, so a long ride gives several points. Points
+    carry a ride number (in no particular order), never the ride itself: the page is public."""
+    by_block: dict[tuple[str, int], list[dict[str, Any]]] = defaultdict(list)
     for r in rows:
-        by_ride[r["activity_id"]].append(r)
+        start, at = starts.get(r["activity_id"]), r.get("start_timestamp")
+        hour = int((timestamp(at) - timestamp(start)) // TEMPERATURE_BLOCK_S) if start and at else 0
+        by_block[(r["activity_id"], max(hour, 0))].append(r)
+    blocks: dict[tuple[str, int], list[dict[str, Any]]] = {}
+    for key in sorted(by_block):
+        earlier = [k for k in blocks if k[0] == key[0]]
+        if len(by_block[key]) < MIN_BLOCK_PASSES and earlier:
+            blocks[earlier[-1]].extend(by_block[key])
+        else:
+            blocks[key] = list(by_block[key])
+    rides = {a: i + 1 for i, a in enumerate(sorted({k[0] for k in blocks}))}
     points = []
-    for ride_rows in by_ride.values():
-        temperatures = [r["temperature_c"] for r in ride_rows if r["temperature_c"] is not None]
+    for (activity, _), block_rows in blocks.items():
+        temperatures = [r["temperature_c"] for r in block_rows if r["temperature_c"] is not None]
         if not temperatures:
             continue
-        weights = [r["weight"] for r in ride_rows]
+        weights = [r["weight"] for r in block_rows]
         points.append({
+            "ride": rides[activity],
             "temperature_c": sum(temperatures) / len(temperatures),
-            "vibration": weighted_mean([r["vibration"] - fit.speed_exponent * r["speed"] for r in ride_rows], weights),
-            "passes": len(ride_rows),
+            "vibration": weighted_mean([r["vibration"] - fit.speed_exponent * r["speed"] for r in block_rows], weights),
+            "passes": len(block_rows),
         })
     return sorted(points, key=lambda p: p["temperature_c"])
+
+
+def timestamp(text: str) -> float:
+    return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
 
 
 def axle_pressure(setup: dict[str, Any] | None) -> float | None:
@@ -203,7 +226,7 @@ def pressure_fit(passes: Sequence[dict[str, Any]], pressure_of: dict[str, float]
     since the first ride), a steady drift over time is fitted too, so it can't pass for pressure."""
     use_temperature = temperature_usable(passes)
     passes = [p for p in passes if p["activity_id"] in pressure_of
-              and (not use_temperature or p.get("temperature_c") is not None)
+              and (not use_temperature or has_settled_temperature(p))
               and (day_of is None or p["activity_id"] in day_of)]
 
     def xs(p: dict[str, Any]) -> list[float]:
@@ -212,11 +235,11 @@ def pressure_fit(passes: Sequence[dict[str, Any]], pressure_of: dict[str, float]
             columns.append(day_of[p["activity_id"]])
         return columns + [math.log(pressure_of[p["activity_id"]])]  # pressure last: coefs[-1]
 
-    locations: dict[tuple[int, int], list[dict[str, Any]]] = defaultdict(list)
+    segments: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for p in passes:
-        locations[(p["stroke_id"], p["segment_index"])].append(p)
+        segments[segment_key(p)].append(p)  # one direction at a time, like the speed fit
     rows, owners = [], []
-    for group in locations.values():
+    for group in segments.values():
         if len({pressure_of[p["activity_id"]] for p in group}) < 2:
             continue  # only places ridden at more than one pressure say anything about pressure
         weights = [p.get("weight", 1.0) for p in group]
@@ -345,9 +368,10 @@ def data_gathered(passes: Sequence[dict[str, Any]], setups: dict[Path, dict[str,
 def summarize(passes: Sequence[dict[str, Any]], setups: dict[Path, dict[str, Any] | None]) -> dict[str, Any]:
     """Everything the page shows, as plain numbers (embedded in the page as DATA)."""
     fit = fit_conditions(passes)
-    rows = deviation_rows(passes, fit) if fit.method == "within-location" else []
+    rows = deviation_rows(passes, fit) if fit.method == "within-segment" else []
+    starts = ride_starts(passes, setups)
     spread = leave_one_out(passes)
-    temperatures = [p["temperature_c"] for p in passes if p.get("temperature_c") is not None]
+    temperatures = [p["temperature_c"] for p in passes if has_settled_temperature(p)]
     pressures = pressure_counts(passes, setups)
     pressure = pressure_check(passes, setups)
     return {
@@ -359,7 +383,7 @@ def summarize(passes: Sequence[dict[str, Any]], setups: dict[Path, dict[str, Any
         "fit": {
             "method": fit.method,
             "rows": fit.pass_count,
-            "locations": fit.group_count,
+            "segments": fit.group_count,
             "speed_exponent": rounded(fit.speed_exponent),
             "speed_exponent_range": [rounded(min(spread["speed"])), rounded(max(spread["speed"]))] if spread["speed"] else None,
             "temperature_coef": rounded(fit.temperature_coef, 6),
@@ -371,7 +395,8 @@ def summarize(passes: Sequence[dict[str, Any]], setups: dict[Path, dict[str, Any
         "temperature_rule": {"rides": MIN_TEMPERATURE_ACTIVITIES, "span_c": MIN_TEMPERATURE_SPAN_C,
                              "observed_span_c": round(max(temperatures) - min(temperatures), 1) if temperatures else None},
         "speed_bins": [{k: rounded(v) if isinstance(v, float) else v for k, v in b.items()} for b in speed_bins(rows, fit)] if rows else [],
-        "ride_points": [{k: rounded(v) if isinstance(v, float) else v for k, v in p.items()} for p in ride_points(rows, fit)],
+        "temperature_points": [{k: rounded(v) if isinstance(v, float) else v for k, v in p.items()}
+                               for p in temperature_points(rows, fit, starts)],
         "pressures": pressures,
         "pressure_check": pressure,
         "pressure_ready": pressure["clear"],
@@ -471,7 +496,7 @@ def speed_chart(data: dict[str, Any]) -> str:
     points = [{"x": p["speed"], "y": p["vibration"],
                "tip": f"{ratio_label(p['speed'])} speed: {ratio_label(p['vibration'])} vibration ({p['passes']} passes)"}
               for p in bins]
-    return svg_chart(points, (b, 0.0), "Speed compared with other passes at the same spot",
+    return svg_chart(points, (b, 0.0), "Speed compared with other passes at the same spot, same direction",
                      "Vibration compared",
                      [(t, ratio_label(t)) for t in ratio_ticks(*x_range)],
                      [(t, ratio_label(t)) for t in ratio_ticks(*y_range)],
@@ -479,9 +504,17 @@ def speed_chart(data: dict[str, Any]) -> str:
                      "How vibration changes with speed, from passes over the same segments")
 
 
-def ride_spread(rides: Sequence[dict[str, Any]], c: float) -> float | None:
+def ride_spread(points: Sequence[dict[str, Any]], c: float) -> float | None:
     """How far rides typically sit from the fitted temperature line (ln, root mean square): the
-    day-to-day differences that temperature does not explain."""
+    day-to-day differences that temperature does not explain. Measured between whole rides (each
+    the pass-weighted mean of its hours), since hours of one ride share that day's offset and
+    would make the spread look smaller than it is."""
+    by_ride: dict[Any, list[dict[str, Any]]] = defaultdict(list)
+    for point in points:
+        by_ride[point.get("ride")].append(point)
+    rides = [{"temperature_c": weighted_mean([q["temperature_c"] for q in hours], [q["passes"] for q in hours]),
+              "vibration": weighted_mean([q["vibration"] for q in hours], [q["passes"] for q in hours])}
+             for hours in by_ride.values()]
     if len(rides) < 3:
         return None
     mean_t = sum(r["temperature_c"] for r in rides) / len(rides)
@@ -492,9 +525,11 @@ def ride_spread(rides: Sequence[dict[str, Any]], c: float) -> float | None:
 
 def temperature_is_clear(data: dict[str, Any]) -> bool:
     """A temperature effect is reported as a finding only when leaving out any one ride keeps its
-    sign, and it changes readings across the rides' temperatures by more than rides typically
-    differ from each other anyway. Otherwise it is too small to tell from day-to-day differences."""
-    c, c_range, rides = data["fit"]["temperature_coef"], data["fit"]["temperature_coef_range"], data["ride_points"]
+    sign (whole rides: the hours of one ride share its day), and it changes readings across the
+    temperatures ridden (every hour's, so a long ride's own swing counts) by more than whole rides
+    typically differ from the line anyway. Otherwise it is too small to tell from day-to-day
+    differences."""
+    c, c_range, rides = data["fit"]["temperature_coef"], data["fit"]["temperature_coef_range"], data["temperature_points"]
     if c is None or not c_range or min(c_range) <= 0 <= max(c_range):
         return False
     spread = ride_spread(rides, c)
@@ -540,7 +575,7 @@ def pressure_finding(data: dict[str, Any]) -> tuple[str, str]:
 
 
 def temperature_chart(data: dict[str, Any]) -> str:
-    rides, c = data["ride_points"], data["fit"]["temperature_coef"]
+    rides, c = data["temperature_points"], data["fit"]["temperature_coef"]
     if len(rides) < 2:
         return '<p class="muted">Not enough rides with a temperature reading to show this yet.</p>'
     x_range = padded([p["temperature_c"] for p in rides], 6.0)
@@ -548,7 +583,7 @@ def temperature_chart(data: dict[str, Any]) -> str:
     mean_t = sum(p["temperature_c"] for p in rides) / len(rides)
     slope = c or 0.0
     points = [{"x": p["temperature_c"], "y": p["vibration"],
-               "tip": f"{p['temperature_c']:.1f} °C ride: {ratio_label(p['vibration'])} vibration ({p['passes']} passes)"}
+               "tip": f"{p['temperature_c']:.1f} °C, ride {p['ride']}: {ratio_label(p['vibration'])} vibration ({p['passes']} passes)"}
               for p in rides]
     step = 5 if x_range[1] - x_range[0] > 12 else 2
     x_ticks = [(t, f"{t:.0f} °C") for t in range(math.ceil(x_range[0] / step) * step, math.floor(x_range[1]) + 1, step)]
@@ -556,9 +591,9 @@ def temperature_chart(data: dict[str, Any]) -> str:
         [(math.log(1 + v / 100), ("+" if v > 0 else "−" if v < 0 else "") + (f"{abs(v)}%" if v else "same"))
          for v in (-10, -5, 0, 5, 10) if y_range[0] <= math.log(1 + v / 100) <= y_range[1]]
     label = f"fitted: {temperature_effect(c)} per 10 °C colder" if c is not None else "not fitted yet"
-    return svg_chart(points, (slope, -slope * mean_t), "Average temperature of the ride",
+    return svg_chart(points, (slope, -slope * mean_t), "Average temperature over an hour of riding",
                      "Vibration compared", x_ticks, y_ticks, x_range, y_range, label,
-                     "Each ride's vibration compared with other rides at the same spots, against its temperature")
+                     "Each hour of riding: its vibration compared with other passes at the same spots, against its temperature")
 
 
 def render_page(data: dict[str, Any]) -> str:
@@ -591,8 +626,8 @@ def render_page(data: dict[str, Any]) -> str:
         f"<td>{p['rides']}</td><td>{p['passes']:,}</td></tr>" for p in data["pressures"])
     speed_rows = "".join(f"<tr><td>{ratio_label(p['speed'])}</td><td>{ratio_label(p['vibration'])}</td><td>{p['passes']}</td></tr>"
                          for p in data["speed_bins"])
-    ride_rows = "".join(f"<tr><td>{p['temperature_c']:.1f} °C</td><td>{ratio_label(p['vibration'])}</td><td>{p['passes']}</td></tr>"
-                        for p in data["ride_points"])
+    ride_rows = "".join(f"<tr><td>{p['temperature_c']:.1f} °C</td><td>{p['ride']}</td><td>{ratio_label(p['vibration'])}</td>"
+                        f"<td>{p['passes']}</td></tr>" for p in data["temperature_points"])
     gathered = data["data"]
     data_json = json.dumps(data, sort_keys=True, separators=(",", ":"))
     return f"""<!DOCTYPE html>
@@ -693,12 +728,14 @@ def render_page(data: dict[str, Any]) -> str:
     <details><summary>Table</summary><table><tr><th>Speed</th><th>Vibration</th><th>Passes</th></tr>{speed_rows}</table></details>
 
     <h2>Temperature</h2>
-    <p>Temperature changes from day to day, not along a ride, so each ride is one point: how much higher or lower it
-      read than the other rides at the same spots, after the speed correction. With few rides, differences between
-      days (mounting, tires, weather) are hard to tell apart from temperature, so the term enters the model only
-      once rides span at least {rule['span_c']:.0f} °C.</p>
+    <p>Temperature changes along a ride as well as from day to day, so each hour of riding is one point: how much
+      higher or lower it read than other passes at the same spots, after the speed correction. The Edge needs a few
+      minutes at the start of a ride to reach the outside air, so readings before it settles are left out of the
+      fit (those passes are corrected with its first settled reading). With few rides, differences between days
+      (mounting, tires, weather) are hard to tell apart from temperature, so the term enters the model only once
+      rides span at least {rule['span_c']:.0f} °C.</p>
     <figure>{temperature_chart(data)}</figure>
-    <details><summary>Table</summary><table><tr><th>Ride temperature</th><th>Vibration</th><th>Passes</th></tr>{ride_rows}</table></details>
+    <details><summary>Table</summary><table><tr><th>Temperature</th><th>Ride</th><th>Vibration</th><th>Passes</th></tr>{ride_rows}</table></details>
 
     <h2>Tire pressure</h2>
     <p>Pressure is recorded for every ride, from a phone page at the bike. It will become a term in the model once

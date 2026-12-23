@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import math
 import random
 import sys
@@ -50,7 +51,7 @@ class ModelPageTests(unittest.TestCase):
         self.assertLessEqual(low, data["fit"]["speed_exponent"])
         self.assertGreaterEqual(high, data["fit"]["speed_exponent"])
         self.assertEqual(len(data["speed_bins"]), model_page.SPEED_BINS)
-        self.assertEqual(len(data["ride_points"]), 4)
+        self.assertEqual(len(data["temperature_points"]), 4)  # no start times: one point per ride
         # Bins follow the fitted line: vibration ≈ b · speed, relative to the same spot.
         for point in data["speed_bins"]:
             self.assertAlmostEqual(point["vibration"], 0.8 * point["speed"], delta=0.02)
@@ -137,6 +138,38 @@ class ModelPageTests(unittest.TestCase):
         self.assertFalse(data["pressure_ready"])
         self.assertIn(data["pressure_check"]["reason"], ("sign", "spread"))
         self.assertIn("No clear effect yet", model_page.render_page(data))
+
+    def test_a_long_ride_gives_a_point_per_hour(self) -> None:
+        # Ride r4 lasts three hours and cools from 22 to 12 °C; the others are an hour each.
+        passes = synthetic_passes(0.8, -0.01, self.rides, segments=120)
+        for p in passes:
+            minute = p["segment_index"] % 60 if p["activity_id"] != "r4" else p["segment_index"] * 1.5
+            p["start_timestamp"] = f"2026-12-1{int(p['activity_id'][1])}T{10 + int(minute // 60):02d}:{int(minute % 60):02d}:00Z"
+            if p["activity_id"] == "r4":
+                p["temperature_c"] = 22.0 - 10.0 * minute / 180
+        setups = {Path(a): {"activity_id": a, "ride_start": f"2026-12-1{a[1]}T10:00:00Z"} for a in self.rides}
+        data = model_page.summarize(passes, setups)
+        points = data["temperature_points"]
+        self.assertEqual(sorted(p["ride"] for p in points), [1, 2, 3, 4, 4, 4])
+        long_ride = sorted((p["temperature_c"] for p in points if p["ride"] == 4), reverse=True)
+        self.assertGreater(long_ride[0] - long_ride[-1], 5)
+        self.assertNotIn("r4", json.dumps(points))
+
+    def test_hours_of_one_ride_do_not_shrink_the_spread_between_rides(self) -> None:
+        rides = [{"ride": 1, "temperature_c": 5.0, "vibration": 0.05, "passes": 100},
+                 {"ride": 2, "temperature_c": 10.0, "vibration": -0.05, "passes": 100},
+                 {"ride": 3, "temperature_c": 15.0, "vibration": 0.05, "passes": 100}]
+        # Ride 3 split into ten hours that agree with each other: the same three days.
+        hours = rides[:2] + [dict(rides[2], passes=10) for _ in range(10)]
+        self.assertAlmostEqual(model_page.ride_spread(hours, 0.0), model_page.ride_spread(rides, 0.0))
+
+    def test_readings_before_the_edge_settles_stay_out_of_the_temperature_fit(self) -> None:
+        passes = synthetic_passes(0.8, -0.01, self.rides)
+        # Warm-up passes with a reading 15 °C off: left out, so c is unchanged.
+        for p in passes[:12]:
+            p.update(temperature_c=p["temperature_c"] + 15, temperature_settled=False)
+        data = model_page.summarize(passes, {})
+        self.assertAlmostEqual(data["fit"]["temperature_coef"], -0.01, delta=0.002)
 
     def test_temperature_not_fitted_until_rides_span_enough(self) -> None:
         passes = synthetic_passes(0.8, 0.0, {"r1": 10.0, "r2": 11.0, "r3": 12.0})
