@@ -197,6 +197,41 @@ class ModelPageTests(unittest.TestCase):
         self.assertFalse(model_page.temperature_is_clear(data))
         self.assertIn("No clear effect yet", model_page.render_page(data))
 
+    def negligible_case(self, offsets: dict[str, float], rides: dict[str, float] | None = None) -> dict:
+        rides = rides or {"r1": 2.0, "r2": 6.0, "r3": 10.0, "r4": 14.0, "r5": 19.0}
+        passes = synthetic_passes(0.8, -0.0005, rides)
+        for p in passes:
+            p["log_value"] += offsets[p["activity_id"]]
+        return model_page.summarize(passes, {})
+
+    def test_no_meaningful_temperature_effect_is_a_finding(self) -> None:
+        # 0.5% per 10 °C over 17 °C and five rides, days differing by a few percent (more than the
+        # effect, so it is not a clear one), not in step with temperature.
+        data = self.negligible_case({"r1": 0.0, "r2": -0.03, "r3": 0.03, "r4": 0.02, "r5": -0.02})
+        self.assertTrue(model_page.temperature_is_negligible(data))
+        page = model_page.render_page(data)
+        self.assertIn("No meaningful effect</div>", page)
+        self.assertIn("Under ±3% per 10 °C", page)
+
+    def test_a_wide_range_is_not_no_effect(self) -> None:
+        # The same small effect, but days differ enough that leaving one out swings it past 3%.
+        data = self.negligible_case({"r1": 0.0, "r2": 0.12, "r3": -0.12, "r4": -0.10, "r5": 0.10})
+        self.assertGreater(max(abs(v) for v in data["fit"]["temperature_coef_range"]), math.log(1.03) / 10)
+        self.assertFalse(model_page.temperature_is_negligible(data))
+        self.assertIn("No clear effect yet", model_page.render_page(data))
+
+    def test_no_effect_needs_a_wide_span_and_enough_rides(self) -> None:
+        data = self.negligible_case({"r1": 0.0, "r2": -0.03, "r3": 0.03, "r4": 0.02, "r5": -0.02})
+        self.assertTrue(model_page.temperature_is_negligible(data))
+        # The same fit, with the hours squeezed into 12 °C.
+        narrow = json.loads(json.dumps(data))
+        for q in narrow["temperature_points"]:
+            q["temperature_c"] = 5.0 + 12.0 * (q["temperature_c"] - 2.0) / 17.0
+        self.assertFalse(model_page.temperature_is_negligible(narrow))
+        few = self.negligible_case({"r1": 0.0, "r2": -0.03, "r3": 0.03, "r4": -0.02},
+                                   {"r1": 2.0, "r2": 8.0, "r3": 14.0, "r4": 19.0})
+        self.assertFalse(model_page.temperature_is_negligible(few))
+
     def test_data_gathered_counts_sensor_miles_and_each_road_once(self) -> None:
         passes = synthetic_passes(0.8, 0.0, {"111": 10.0, "222": 12.0}, segments=3)
         for p in passes:

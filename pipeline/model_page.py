@@ -59,6 +59,13 @@ SPEED_BINS = 10
 # The temperature chart and rule take one point per hour of each ride, so a long ride whose
 # temperature swings counts more than once; a stretch with fewer passes joins the hour before.
 TEMPERATURE_BLOCK_S = 3600
+# No effect can be a finding too: once leaving out any one ride keeps the temperature effect within
+# NEGLIGIBLE_PCT_PER_10C either way (a third of a colour class; chosen before looking), over hours
+# spanning NEGLIGIBLE_SPAN_C from at least NEGLIGIBLE_RIDES rides, the page says it is too small to
+# matter rather than not clear yet.
+NEGLIGIBLE_PCT_PER_10C = 3.0
+NEGLIGIBLE_SPAN_C = 15.0
+NEGLIGIBLE_RIDES = 5
 MIN_BLOCK_PASSES = 20
 # A pressure term needs several rides at each of at least two pressures: with one ride at a
 # pressure, that ride's day-to-day difference would pass for the pressure's effect. It also needs
@@ -402,6 +409,8 @@ def summarize(passes: Sequence[dict[str, Any]], setups: dict[Path, dict[str, Any
                       "temperature_c": REFERENCE_TEMPERATURE_C},
         "grade_rule": {"segments": MIN_GRADE_SEGMENTS, "max_grade": MAX_GRADE},
         "temperature_rule": {"rides": MIN_TEMPERATURE_ACTIVITIES, "span_c": MIN_TEMPERATURE_SPAN_C,
+                             "negligible_pct_per_10c": NEGLIGIBLE_PCT_PER_10C, "negligible_span_c": NEGLIGIBLE_SPAN_C,
+                             "negligible_rides": NEGLIGIBLE_RIDES,
                              "observed_span_c": round(max(temperatures) - min(temperatures), 1) if temperatures else None},
         "speed_bins": [{k: rounded(v) if isinstance(v, float) else v for k, v in b.items()} for b in speed_bins(rows, fit)] if rows else [],
         "temperature_points": [{k: rounded(v) if isinstance(v, float) else v for k, v in p.items()}
@@ -548,6 +557,20 @@ def temperature_is_clear(data: dict[str, Any]) -> bool:
     return abs(c) * span > spread
 
 
+def temperature_is_negligible(data: dict[str, Any]) -> bool:
+    """No meaningful temperature effect, as a finding: not a clear effect (``temperature_is_clear``),
+    and leaving out any one ride keeps it within ±NEGLIGIBLE_PCT_PER_10C per 10 °C, over hourly
+    points spanning NEGLIGIBLE_SPAN_C from NEGLIGIBLE_RIDES or more rides. With a narrower span or
+    fewer rides even a range this tight could hide an effect, so it stays "not clear yet"."""
+    c_range, points, rule = data["fit"]["temperature_coef_range"], data["temperature_points"], data["temperature_rule"]
+    if data["fit"]["temperature_coef"] is None or not c_range or not points or temperature_is_clear(data):
+        return False
+    limit = math.log(1 + rule["negligible_pct_per_10c"] / 100) / 10
+    span = max(q["temperature_c"] for q in points) - min(q["temperature_c"] for q in points)
+    return (max(abs(v) for v in c_range) <= limit and span >= rule["negligible_span_c"]
+            and len({q.get("ride") for q in points}) >= rule["negligible_rides"])
+
+
 def pressure_finding(data: dict[str, Any]) -> tuple[str, str]:
     """The tire pressure tile: its headline and the note saying what it rests on, or what is
     still missing."""
@@ -618,7 +641,11 @@ def render_page(data: dict[str, Any]) -> str:
     else:
         effects = sorted([-10 * v for v in c_range]) if c_range else []
         spread = f"leaving out any one ride, {pct(effects[0])} to {pct(effects[-1])}." if effects else ""
-        if not temperature_is_clear(data):
+        if temperature_is_negligible(data):
+            temp_value = "No meaningful effect"
+            temp_note = (f"Under ±{rule['negligible_pct_per_10c']:g}% per 10 °C over the temperatures ridden "
+                         f"(best estimate {temperature_effect(c)} per 10 °C colder); {spread}")
+        elif not temperature_is_clear(data):
             temp_value = "No clear effect yet"
             temp_note = (f"Best estimate {temperature_effect(c)} per 10 °C colder, smaller than the "
                          f"differences between rides; {spread}")
@@ -753,7 +780,10 @@ def render_page(data: dict[str, Any]) -> str:
       minutes at the start of a ride to reach the outside air, so readings before it settles are left out of the
       fit (those passes are corrected with its first settled reading). With few rides, differences between days
       (mounting, tires, weather) are hard to tell apart from temperature, so the term enters the model only once
-      rides span at least {rule['span_c']:.0f} °C.</p>
+      rides span at least {rule['span_c']:.0f} °C. Colder rubber is said to ride harsher; if leaving out any one ride
+      keeps the effect under {rule['negligible_pct_per_10c']:g}% per 10 °C either way, over at least
+      {rule['negligible_span_c']:.0f} °C from {rule['negligible_rides']} or more rides, the page reports no meaningful
+      effect.</p>
     <figure>{temperature_chart(data)}</figure>
     <details><summary>Table</summary><table><tr><th>Temperature</th><th>Ride</th><th>Vibration</th><th>Passes</th></tr>{ride_rows}</table></details>
 
