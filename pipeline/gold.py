@@ -120,10 +120,7 @@ def build(
         newest.update(contrib.newest_hashes(contrib_bucket, log))
     if derived_bucket is not None:
         log(f"silver: {derived.pull_silver(derived_bucket, output_root)} files pulled")
-        versions = derived.network_versions(derived_bucket)
-        if len(versions) != 1:
-            raise ValueError(f"expected one network in the derived bucket, found {versions or 'none'}")
-        version = versions[0]
+        version = derived.current_network(derived_bucket)
         elevation = next((o["etag"] for o in derived_bucket.objects(f"{derived.NETWORK}{version}/")
                           if o["key"].endswith("/" + derived.ELEVATION_FILE)), None)
     else:

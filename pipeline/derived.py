@@ -7,6 +7,10 @@ Layout:
     network/<version>/network.sqlite                the road segmentation (pipeline.network)
     network/<version>/<extract>.osm.pbf             the OSM extract it was built from
     network/<version>/elevation.sqlite              road elevation profiles (pipeline.elevation), when built
+    network/<version>/regions.json                  the Geofabrik regions it covers (pipeline.regions)
+    network/CURRENT                                 the network and tileset every job uses, when more than
+                                                    one is in the bucket ({"network", "tileset"})
+    regions/                                        Geofabrik's region index and the regions rides need
     valhalla/<tileset>/<file>                       Valhalla's tiles and config; <tileset> is the
                                                     tile file's timestamp, which map matching records
     gold/                                           the private map, the public page, and the manifest
@@ -35,7 +39,7 @@ import os
 import sys
 from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 from pipeline.r2 import Bucket
 
@@ -130,8 +134,45 @@ def pull_silver(bucket: DerivedBucket, output_root: Path, log: Callable[[str], N
 # --- network and Valhalla -----------------------------------------------------------------------
 
 
+CURRENT_KEY = f"{NETWORK}CURRENT"
+
+
 def network_versions(bucket: DerivedBucket) -> list[str]:
     return sorted({o["key"].split("/")[1] for o in bucket.objects(NETWORK) if o["key"].endswith("/network.sqlite")})
+
+
+def read_current(bucket: Any) -> dict[str, Any] | None:
+    data = bucket.get(CURRENT_KEY) if hasattr(bucket, "get") else None
+    return json.loads(data) if data else None
+
+
+def current_network(bucket: Any) -> str:
+    """The network every job uses: ``network/CURRENT``'s, else the only one in the bucket."""
+    current = read_current(bucket)
+    if current is not None:
+        return current["network"]
+    versions = network_versions(bucket)
+    if len(versions) != 1:
+        raise ValueError(f"expected one network in the derived bucket, found {versions or 'none'}, "
+                         "and no network/CURRENT")
+    return versions[0]
+
+
+def current_tileset(bucket: Any) -> int | None:
+    """``network/CURRENT``'s tileset, or None (then the newest)."""
+    current = read_current(bucket)
+    return int(current["tileset"]) if current is not None else None
+
+
+def set_current(bucket: Any, version: str, tileset: int) -> dict[str, Any]:
+    """Point every job at a pushed network and tileset."""
+    if version not in network_versions(bucket):
+        raise ValueError(f"no network {version} in the bucket")
+    if not any(o["key"] == f"{VALHALLA}{tileset}/{TILE_FILE}" for o in bucket.objects(f"{VALHALLA}{tileset}/")):
+        raise ValueError(f"no Valhalla tileset {tileset} in the bucket")
+    current = {"network": version, "tileset": tileset}
+    bucket.put(CURRENT_KEY, (json.dumps(current) + "\n").encode(), "application/json")
+    return current
 
 
 def push_network(bucket: DerivedBucket, network_path: Path, extract: Path | None,
@@ -155,14 +196,11 @@ def push_network(bucket: DerivedBucket, network_path: Path, extract: Path | None
 
 
 def pull_network(bucket: DerivedBucket, output_root: Path, version: str | None = None) -> Path:
-    """The network (the only one, or ``version``) under ``<output root>/network/<version>/``, with its
+    """The network (the current one, or ``version``) under ``<output root>/network/<version>/``, with its
     elevation profiles if they were pushed."""
-    versions = network_versions(bucket)
     if version is None:
-        if len(versions) != 1:
-            raise ValueError(f"expected one network in the bucket, found {versions or 'none'}; pass --version")
-        version = versions[0]
-    elif version not in versions:
+        version = current_network(bucket)
+    elif version not in network_versions(bucket):
         raise ValueError(f"no network {version} in the bucket")
     pull_prefix(bucket, f"{NETWORK}{version}/", output_root / "network" / version,
                 only={"network.sqlite", ELEVATION_FILE})
@@ -181,8 +219,11 @@ def push_valhalla(bucket: DerivedBucket, directory: Path, log: Callable[[str], N
 
 def pull_valhalla(bucket: DerivedBucket, directory: Path, tileset: int | None = None,
                   log: Callable[[str], None] = print) -> int:
-    """Valhalla's files into ``directory``, with the tile file's timestamp restored."""
+    """Valhalla's files (``tileset``, else ``network/CURRENT``'s, else the newest) into ``directory``,
+    with the tile file's timestamp restored."""
     tilesets = sorted({int(o["key"].split("/")[1]) for o in bucket.objects(VALHALLA)})
+    if tileset is None:
+        tileset = current_tileset(bucket)
     if tileset is None:
         if not tilesets:
             raise ValueError("no Valhalla tiles in the bucket")

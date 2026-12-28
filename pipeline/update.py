@@ -32,7 +32,7 @@ from typing import Any
 
 import psycopg
 
-from pipeline import bronze, contrib, derived, ingest, map_match
+from pipeline import bronze, contrib, derived, ingest, map_match, regions
 from pipeline.db import DATABASE_URL_ENV, connect
 from pipeline.network import Network
 from pipeline.r2 import Bucket
@@ -77,12 +77,13 @@ def update(
         contrib.prune_silver(derived_bucket, output_root, current, log)
     if derived_bucket is not None:
         log(f"silver: {derived.pull_silver(derived_bucket, output_root)} files pulled")
-        versions = derived.network_versions(derived_bucket)
-        if len(versions) != 1:
-            raise ValueError(f"expected one network in the derived bucket, found {versions or 'none'}")
-        network: Any = LazyNetwork(versions[0], lambda: derived.pull_network(derived_bucket, output_root, versions[0]))
+        version = derived.current_network(derived_bucket)
+        network: Any = LazyNetwork(version, lambda: derived.pull_network(derived_bucket, output_root, version))
+        network_dir = None
     else:
-        network = Network(ingest.find_network(output_root / "network"))
+        local_network = ingest.find_network(output_root / "network")
+        network = Network(local_network)
+        version, network_dir = network.version, local_network.parent
     try:
         fit_paths = sorted(bronze_dir.glob("*_ACTIVITY.fit"))
         if contrib_bucket is not None:
@@ -96,6 +97,12 @@ def update(
             log(f"{result.activity_id}: FAILED {result.error}")
         else:
             log(f"{result.activity_id}: " + ", ".join(f"{step} {status}" for step, status in result.steps.items()))
+    runs = [r.run_directory for r in results if r.run_directory is not None and r.run_directory.exists()
+            and not r.error]
+    try:
+        regions.check_update(output_root, runs, version, network_dir, derived_bucket, log)
+    except (OSError, ValueError) as error:  # the check must not stop silver from being pushed
+        log(f"regions: check failed ({type(error).__name__}: {error})")
     if derived_bucket is not None:
         runs = [r.run_directory for r in results if r.run_directory is not None and r.run_directory.exists()]
         log(f"silver: {derived.push_silver(derived_bucket, output_root, runs, log)} files pushed")

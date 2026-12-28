@@ -7,11 +7,12 @@ services:
     ports:
       - "8002:8002"
     environment:
-      # Kansas covers current rides (the Kansas City area). See docs/DESIGN.md before changing regions:
-      # rebuilding tiles changes Valhalla edge IDs, so every ride must be re-matched.
-      tile_urls: https://download.geofabrik.de/north-america/us/kansas/kansas-latest.osm.pbf
+      # No download: the tiles are built from the merged extract `python -m pipeline.regions rebuild`
+      # puts in the volume, or copied in from the cluster's with `python -m pipeline.regions
+      # install-tiles` (a new computer). Rebuilding tiles changes Valhalla edge IDs, so every ride
+      # is matched again; see docs/DESIGN.md before changing regions.
       use_tiles_ignore_pbf: "True"
-      force_rebuild: "False"
+      force_rebuild: "${VALHALLA_FORCE_REBUILD:-False}"
       build_elevation: "False"
       build_admins: "True"
       build_time_zones: "True"

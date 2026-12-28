@@ -146,6 +146,14 @@ def ingest_activity(
 
 
 def find_network(network_root: Path) -> Path:
+    """The network under ``network_root``: the one ``CURRENT`` names (``pipeline.regions rebuild``
+    writes it), else the only one."""
+    current = network_root / "CURRENT"
+    if current.exists():
+        path = network_root / json.loads(current.read_text(encoding="utf-8"))["network"] / "network.sqlite"
+        if not path.exists():
+            raise ValueError(f"{current} names a network that is not there: {path}")
+        return path
     candidates = sorted(network_root.glob("*/network.sqlite"))
     if len(candidates) != 1:
         found = ", ".join(str(path) for path in candidates) or "none"

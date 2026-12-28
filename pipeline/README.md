@@ -34,17 +34,27 @@ Segments come from the map, not from rides, so every step below except the netwo
 2. `pipeline/map_match.py` matches one processed run with Valhalla and writes `matched_records.csv` (each GPS record's matched edge, OSM way, and position, plus speed, vibration, Edge temperature, packet sequence number, peak acceleration, and clipped flag), `matched_edges.csv` (the ordered edge path), and `map_match.json` into the run directory.
 3. `pipeline/segments.py` places one or more matched runs on the network and writes `segment_passes.csv` and `segment_passes.json` into each run directory. Each pass carries its mean temperature, the median log vibration RMS per band and for both bands combined (root sum of squares), the largest peak acceleration, and the number of clipped packets. A packet that the Edge recorded in two consecutive records (same sequence number) is counted once. Each pass also records the stretch of its segment it covered (`covered_from_m`, `covered_to_m`; an end reaches the segment boundary where the ride crossed it), which sets its coverage and what the map draws. Records are left unplaced when Valhalla matched them more than 15 m from their GPS position: that is a wrong road, typically a parallel one chosen because the path actually ridden is not connected in OSM where the rider joined it.
 
-Start Valhalla locally from the repository root; the first start downloads the Kansas OSM extract and builds routing tiles into a Docker volume, which takes several minutes. Build the network from the **same** extract Valhalla used, copied out of its volume:
+Valhalla runs locally from the repository root (`compose.yaml`, the image pinned to the cluster's). It downloads nothing: on a new computer, copy in the tiles the cluster serves, which is what keeps local and cluster silver identical; the network comes from the derived bucket the same way:
 
 ```sh
-docker compose up -d valhalla
-curl http://localhost:8002/status   # ready when this returns JSON
-mkdir -p pipeline/output/osm
-docker compose cp valhalla:/custom_files/kansas-latest.osm.pbf pipeline/output/osm/
-python -m pipeline.network pipeline/output/osm/kansas-latest.osm.pbf   # once per extract (~30 s)
+python -m pipeline.regions install-tiles          # the cluster's current tiles into the local Valhalla
+curl http://localhost:8002/status                 # ready when this returns JSON
+python -m pipeline.derived pull-network           # pipeline/output/network/<version>/
 python -m pipeline.map_match pipeline/output/<activity-id>-<hash>
 python -m pipeline.segments pipeline/output/network/<version>/network.sqlite pipeline/output/<activity-id>-<hash>
 ```
+
+### Map regions
+
+The network and tiles are built from Geofabrik extracts of whole regions (US states; currently Kansas and Missouri), merged into one file that both Valhalla and `pipeline.network` read. `pipeline/regions.py` checks every ride against Geofabrik's region outlines (its public `index-v1.json`; only outlines are downloaded, no ride point is sent), caching each run's regions in `regions.json`. `pipeline.update` then records any region a ride reaches that the network lacks in `regions/needed.json` in the derived bucket (`pipeline/output/regions/` locally) and logs it; such a ride stays on the map as far as the map goes. To cover the new region, on a computer:
+
+```sh
+python -m pipeline.regions rebuild           # covered + needed regions (or --regions us/kansas us/missouri, --add us/iowa)
+python -m pipeline.regions switch <version>  # the cluster's jobs and Valhalla now use it
+kubectl rollout restart deployment/randosense-pipeline-valhalla
+```
+
+`rebuild` downloads each region's extract once (`pipeline/output/osm/<region>.osm.pbf`, kept, so a newer Geofabrik extract alone never rematches every ride), merges them, rebuilds the local Valhalla's tiles from the merged file, builds the network (with `regions.json` beside it), matches every local ride again, builds the elevation profiles, writes `pipeline/output/network/CURRENT`, and pushes the network, extract, profiles, tiles and index to the derived bucket (`--no-push` to stop before; `push <version>` pushes such a build later). Pushing needs `network/CURRENT` in the bucket, so the cluster never sees two networks without being told which to use: before the first rebuild, point it at the network in use (`switch <version> --tileset <tileset>`). Pushing changes nothing for the cluster: every job uses the network and tileset `network/CURRENT` names, which `switch` writes. After the switch, the next `update` matches every ride again (the tileset changed) and gold rebuilds the map. Pause the update job across the switch and the Valhalla restart (`kubectl patch cronjob randosense-pipeline-update -p '{"spec":{"suspend":true}}'`, then `false`), so no ride is matched with the new network against the old tiles; any that were would be matched again anyway once Valhalla serves the new tiles.
 
 Set `VALHALLA_URL` or pass `--valhalla-url` to use another Valhalla instance. Segment IDs are only comparable within one network version; see the map-matching notes in `docs/DESIGN.md`.
 
@@ -60,7 +70,7 @@ Set `VALHALLA_URL` or pass `--valhalla-url` to use another Valhalla instance. Se
 ```sh
 pip install -r pipeline/requirements-elevation.txt   # rasterio; not in the cluster image
 python -m pipeline.elevation build pipeline/output/network/<version>/network.sqlite pipeline/output \
-  --extract pipeline/output/network/<version>/kansas-latest.osm.pbf
+  --extract pipeline/output/network/<version>/kansas-missouri.osm.pbf
 python -m pipeline.elevation compare pipeline/output/network/<version>/elevation.sqlite \
   pipeline/output/network/<version>/network.sqlite pipeline/output/<activity-id>-<hash>
 ```
@@ -103,7 +113,7 @@ python -m pipeline.update --derived          # also pull silver first and push w
 python -m pipeline.derived pull-silver       # copy the cluster's silver into pipeline/output/
 ```
 
-`randosense-derived` holds everything rebuilt from bronze: `silver/<run>/` (run directories, as under `pipeline/output/`), `network/<version>/` (the segmentation and the OSM extract it was built from), and `valhalla/<tileset>/` (Valhalla's tiles and config). Silver depends on the exact tileset and network, so both are built once on a computer and pushed (`python -m pipeline.derived push-network ... --extract ...`, `push-valhalla <dir>`); the cluster's Valhalla serves those very tiles with the same pinned image as `compose.yaml`, never rebuilding them. Valhalla identifies a tileset by its tile file's modification time, which `pull-valhalla` restores. Pushes and pulls move only files whose MD5 differs. In the cluster, the 155 MB network is only downloaded when a ride needs new segment passes.
+`randosense-derived` holds everything rebuilt from bronze: `silver/<run>/` (run directories, as under `pipeline/output/`), `network/<version>/` (the segmentation, the OSM extract it was built from, its elevation profiles and the regions it covers), `network/CURRENT` (the network and tileset every job uses), `valhalla/<tileset>/` (Valhalla's tiles and config), and `regions/` (Geofabrik's region index and the regions rides need). Silver depends on the exact tileset and network, so both are built once on a computer and pushed (`pipeline.regions rebuild`, see "Map regions"); the cluster's Valhalla serves those very tiles with the same pinned image as `compose.yaml`, never rebuilding them. Valhalla identifies a tileset by its tile file's modification time, which `pull-valhalla` restores. Pushes and pulls move only files whose MD5 differs. In the cluster, the network is only downloaded when a ride needs new segment passes.
 
 Silver is byte-identical locally and in the cluster (checked file by file, Dec 15). Log-scale values in `segment_passes.csv` are rounded to 9 decimals so the last-bit differences between macOS's and Linux's math libraries never reach the files.
 
