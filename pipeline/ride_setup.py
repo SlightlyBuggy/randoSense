@@ -17,10 +17,19 @@ Reads the ride's start time from ``silver_records.csv`` in a run directory and w
   changed fingerprint.
 
 The sensor is the one given, or the only sensor in the database; later it comes from the hardware
-ID the firmware reports (DESIGN.md). The bike is the one given, or else the bike the sensor was
-installed on at the start; later it comes from the activity's Garmin Connect gear, and the
-installation becomes a cross-check. The file is rewritten only when its content changes, so
-rerunning is idempotent.
+ID the firmware reports (DESIGN.md). The bike is, in order:
+
+1. the one given (held if the sensor was installed on another bike at the start);
+2. the bike linked to the activity's Garmin Connect gear (``garmin_gear``, read from the bronze
+   description ``<activity id>.json`` beside the FIT file; ``setup.bike_for_gear`` matches the
+   gear's UUID, or its name until the UUID is linked). One sensor moves between bikes without the
+   move being recorded: a ride on a bike's gear had the sensor on that bike, at the mount it last
+   had there (``setup.resolve_ride_setup``). Held if the gear is linked to no bike, or the sensor
+   was never mounted on that bike;
+3. otherwise (no gear, as on contributors' uploads), the bike the sensor was installed on at the
+   start.
+
+The file is rewritten only when its content changes, so rerunning is idempotent.
 """
 
 from __future__ import annotations
@@ -40,7 +49,7 @@ from pipeline import contrib
 from pipeline.db import connect
 from pipeline.process_activity import parse_utc_timestamp
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 FILE_NAME = "ride_setup.json"
 
 
@@ -54,6 +63,29 @@ def ride_start(run_directory: Path) -> datetime:
         for row in csv.DictReader(handle):
             return parse_utc_timestamp(row["timestamp"])
     raise ValueError(f"{run_directory}: silver_records.csv has no records")
+
+
+def garmin_gear(description_path: Path) -> dict[str, str | None] | None:
+    """The activity's bike gear from its bronze description: ``{"uuid", "name"}``, or None when
+    there is no description or no bike gear. The name is the one Garmin Connect shows (its
+    display name, else its custom make and model)."""
+    try:
+        record = json.loads(description_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    bikes = [g for g in record.get("gear") or [] if isinstance(g, dict) and g.get("gearTypeName", "Bike") == "Bike"]
+    if not bikes:
+        return None
+    gear = bikes[0]
+    name = gear.get("displayName") or gear.get("customMakeModel")
+    if not name and gear.get("gearMakeName") not in (None, "Other"):
+        name = f'{gear["gearMakeName"]} {gear.get("gearModelName") or ""}'.strip()
+    return {"uuid": gear.get("uuid"), "name": name}
+
+
+def description_path(fit_path: Path, activity_id: str) -> Path:
+    """Where ``pipeline.bronze pull`` puts an activity's description: beside its FIT file."""
+    return fit_path.with_name(f"{activity_id}.json")
 
 
 def only_sensor(conn: psycopg.Connection) -> str:
@@ -83,7 +115,8 @@ def contributor_status(conn: psycopg.Connection) -> tuple[int, bool]:
 
 
 def resolve_ride(
-    conn: psycopg.Connection, run_directory: Path, bike: str | None = None, sensor: str | None = None
+    conn: psycopg.Connection, run_directory: Path, bike: str | None = None, sensor: str | None = None,
+    gear: dict[str, str | None] | None = None,
 ) -> dict[str, Any]:
     manifest = json.loads((run_directory / "manifest.json").read_text(encoding="utf-8"))
     start = ride_start(run_directory)
@@ -102,6 +135,7 @@ def resolve_ride(
         "sensor_source": "argument" if sensor else None,
         "bike": bike,
         "bike_source": "argument" if bike else None,
+        "garmin_gear": gear,
         "status": "resolved",
         "reason": None,
         "setup": None,
@@ -117,10 +151,18 @@ def resolve_ride(
     installed_on = conn.execute(
         "SELECT setup.sensor_bike_at(%s, %s)", (result["sensor"], start)
     ).fetchone()[0]
-    if installed_on is None:
+    if bike is None and gear is not None:
+        on_gear = conn.execute("SELECT setup.bike_for_gear(%s, %s)", (gear.get("uuid"), gear.get("name"))).fetchone()[0]
+        if on_gear is None:
+            result.update(status="held", reason=(
+                f'Garmin gear "{gear.get("name")}" ({gear.get("uuid")}) is not linked to a bike: '
+                "link it with python -m pipeline.setup gear <bike> <uuid>"))
+            return result
+        result.update(bike=on_gear, bike_source="garmin_gear")
+    elif installed_on is None:
         result.update(status="held", reason=f"sensor {result['sensor']} was not installed on a bike at the ride's start")
         return result
-    if bike is None:
+    elif bike is None:
         result.update(bike=installed_on, bike_source="sensor_install")
     elif bike != installed_on:
         result.update(
@@ -128,9 +170,16 @@ def resolve_ride(
             reason=f"the ride is on {bike}, but sensor {result['sensor']} was installed on {installed_on}",
         )
         return result
-    setup = conn.execute("SELECT setup.resolve_setup(%s, %s)", (result["bike"], start)).fetchone()[0]
+    setup = conn.execute(
+        "SELECT setup.resolve_ride_setup(%s, %s, %s)", (result["bike"], result["sensor"], start)
+    ).fetchone()[0]
     if setup is None:
         raise ValueError(f'no bike named "{result["bike"]}"')
+    if not setup["sensors"]:
+        result.update(status="held", reason=(
+            f"sensor {result['sensor']} has no mount recorded on {result['bike']} by the ride's start: "
+            "record one with install-sensor"))
+        return result
     result.update(setup=setup, setup_fingerprint=fingerprint(setup))
     return result
 
@@ -152,15 +201,24 @@ def read_ride_setup(run_directory: Path) -> dict[str, Any] | None:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def run_gear(run_directory: Path, bronze_directory: Path | None) -> dict[str, str | None] | None:
+    """A run's gear from its activity's description in ``bronze_directory``, if given."""
+    if bronze_directory is None:
+        return None
+    manifest = json.loads((run_directory / "manifest.json").read_text(encoding="utf-8"))
+    return garmin_gear(bronze_directory / f"{manifest['activity_id']}.json")
+
+
 def resolve_runs(
     conn: psycopg.Connection,
     run_directories: Sequence[Path],
     bike: str | None = None,
     sensor: str | None = None,
+    bronze_directory: Path | None = None,
 ) -> list[tuple[Path, dict[str, Any], bool]]:
     results = []
     for run_directory in run_directories:
-        result = resolve_ride(conn, run_directory, bike, sensor)
+        result = resolve_ride(conn, run_directory, bike, sensor, run_gear(run_directory, bronze_directory))
         results.append((run_directory, result, write_ride_setup(run_directory, result)))
     return results
 
@@ -168,14 +226,18 @@ def resolve_runs(
 def main(argv: Iterable[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("run_directories", type=Path, nargs="+", help="processed run directories")
-    parser.add_argument("--bike", help="the bike the rides were on (default: where the sensor was installed)")
+    parser.add_argument("--bike", help="the bike the rides were on (default: from the Garmin gear, else where the "
+                                       "sensor was installed)")
     parser.add_argument("--sensor", help="the sensor that recorded them (default: the only sensor)")
+    parser.add_argument("--bronze", type=Path, default=Path("pipeline/output/bronze"),
+                        help="where the rides' bronze descriptions are, for their Garmin gear "
+                             "(default: pipeline/output/bronze; a missing description means no gear)")
     parser.add_argument("--url", help="database URL (default: $RANDOSENSE_DATABASE_URL or PG* variables)")
     args = parser.parse_args(argv)
     try:
         with connect(args.url) as conn:
             conn.autocommit = True
-            results = resolve_runs(conn, args.run_directories, args.bike, args.sensor)
+            results = resolve_runs(conn, args.run_directories, args.bike, args.sensor, args.bronze)
     except (psycopg.Error, OSError, ValueError, KeyError) as error:
         parser.error(str(error).strip())
     for _, result, changed in results:

@@ -89,7 +89,7 @@ class MigrationTests(DatabaseTestCase):
         from pipeline.db.migrate import migrate
 
         self.assertEqual(self.applied, ["0001_setup", "0002_garage_role", "0003_sensor_placement", "0004_pipeline_role",
-                                        "0005_contributors", "0006_backfill_load"])
+                                        "0005_contributors", "0006_backfill_load", "0007_garmin_gear"])
         self.assertEqual(migrate(self.conn), [])
 
     def test_refuses_an_edited_migration(self) -> None:
@@ -317,13 +317,20 @@ class PlacementTests(DatabaseTestCase):
                  " at_time => %s)", ts("2026-12-13T00:00:00"))
         self.assertIsNone(self.sensor("2026-12-13T12:00:00")["sprung"])
 
-    def test_refuses_a_swing_arm_sensor_past_the_pivot_or_behind_the_axle(self) -> None:
+    def test_refuses_a_swing_arm_sensor_past_the_pivot_or_well_behind_the_axle(self) -> None:
         self.sql("SELECT setup.correct_wheel_suspension('dumont', 'rear', %s, 'swing_arm', 380)",
                  ts("2026-12-10T00:00:00"))
-        for offset in (400, -20):
+        for offset in (380, 400, -60):
             with self.subTest(offset=offset), self.assertRaises(errors.InvalidParameterValue):
                 self.sql("SELECT setup.install_sensor('xiao-1', 'dumont', 'rear swing arm', 'clamp',"
                          " 'rear', %s, 'wheel_side', at_time => %s)", offset, ts("2026-12-13T00:00:00"))
+
+    def test_a_swing_arm_sensor_may_sit_on_the_dropout_just_behind_the_axle(self) -> None:
+        self.sql("SELECT setup.correct_wheel_suspension('dumont', 'rear', %s, 'swing_arm', 559)",
+                 ts("2026-12-10T00:00:00"))
+        self.sql("SELECT setup.install_sensor('xiao-1', 'dumont', 'rear dropout', 'clamp',"
+                 " 'rear', -6, 'wheel_side', at_time => %s)", ts("2026-12-13T00:00:00"))
+        self.assertEqual(self.sensor("2026-12-13T12:00:00")["wheel_motion_ratio"], 1.011)
 
     def test_placement_needs_axle_and_attachment(self) -> None:
         with self.assertRaises(errors.InvalidParameterValue):
@@ -420,12 +427,21 @@ class PipelineRoleTests(DatabaseTestCase):
         self.assertEqual(setup["sensors"][0]["mount_method"], "removable clamp")
         self.assertEqual(self.pipeline.execute("SELECT setup.sensor_bike_at('xiao-1', %s)", at).fetchone()[0], "dumont")
 
+    def test_finds_the_bike_for_a_rides_gear(self) -> None:
+        self.sql("SELECT setup.set_garmin_gear('dumont', NULL, 'Catrike Dumont')")
+        at = ts("2026-12-12T00:00:00")
+        bike = self.pipeline.execute("SELECT setup.bike_for_gear(NULL, 'catrike dumont')").fetchone()[0]
+        self.assertEqual(bike, "dumont")
+        setup = self.pipeline.execute("SELECT setup.resolve_ride_setup('dumont', 'xiao-1', %s)", (at,)).fetchone()[0]
+        self.assertEqual(setup["sensors"][0]["mount_method"], "removable clamp")
+
     def test_cannot_change_anything(self) -> None:
         for statement in (
             "SELECT setup.set_pressure('rear', 55)",
             "SELECT setup.remove_sensor('xiao-1')",
             "INSERT INTO setup.bikes (name) VALUES ('stolen')",
             "UPDATE setup.tire_pressure SET pressure_psi = 10",
+            "SELECT setup.set_garmin_gear('dumont', 'stolen')",
         ):
             with self.subTest(statement=statement), self.assertRaises(errors.InsufficientPrivilege):
                 self.pipeline.execute(statement)

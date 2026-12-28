@@ -8,7 +8,10 @@ Next to it, ``activities/<activity id>.json`` keeps Garmin's activity summary an
 metadata and may be rewritten, and ``weather/<activity id>.json`` Garmin's weather report for the
 activity (fetched once per activity, so rides stored before weather was kept are filled in; a
 failed request is retried on the next run). Only cycling activities from ``SINCE`` on are copied: earlier rides
-are bench tests and synthetic data, not measurements.
+are bench tests and synthetic data, not measurements. The gear says which bike a ride was on
+(``pipeline.ride_setup``) and is often corrected in Garmin Connect after the ride has synced, so it
+is fetched again for rides from the last ``GEAR_RECHECK_DAYS`` days and the description rewritten
+when it changed.
 
 An activity already in bronze is not downloaded again; ``--recheck`` downloads every one and
 stores a new file if Garmin's copy changed (the old one stays).
@@ -39,7 +42,7 @@ import sys
 import urllib.request
 import zipfile
 from collections.abc import Callable, Iterable
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -49,6 +52,7 @@ from pipeline.r2 import Bucket
 
 # The first ride with the sensor mounted (the setup history starts the same day).
 SINCE = date(2026, 12, 10)
+GEAR_RECHECK_DAYS = 14
 ACTIVITY_TYPE = "cycling"  # Garmin's parent type: road, gravel, mountain, indoor, ...
 DEFAULT_TOKENS = Path("~/.config/randosense/garmin")
 TOKEN_FILE = "garmin_tokens.json"
@@ -105,7 +109,8 @@ def sync(
     described = {key[len(ACTIVITY_PREFIX):-len(".json")] for key in bucket.list(ACTIVITY_PREFIX)}
     weathered = {key[len(WEATHER_PREFIX):-len(".json")] for key in bucket.list(WEATHER_PREFIX)}
     counts = {"activities": len(activities), "stored": 0, "changed": 0, "unchanged": 0, "described": 0,
-              "weather": 0}
+              "weather": 0, "regeared": 0}
+    gear_from = (today - timedelta(days=GEAR_RECHECK_DAYS)).isoformat()
     for summary in activities:
         activity_id = str(summary["activityId"])
         if activity_id not in weathered:
@@ -119,6 +124,8 @@ def sync(
         have = stored_fit.get(activity_id, set())
         if have and not recheck and activity_id in described:
             counts["unchanged"] += 1
+            if str(summary.get("startTimeLocal", ""))[:10] >= gear_from:
+                counts["regeared"] += recheck_gear(garmin, bucket, activity_id, summary, log)
             continue
         if not have or recheck:
             data = extract_fit(download_original(activity_id))
@@ -145,6 +152,20 @@ def sync(
             bucket.put(activity_key(activity_id), json.dumps(record, indent=1).encode(), "application/json")
             counts["described"] += 1
     return counts
+
+
+def recheck_gear(garmin: GarminLike, bucket: BucketLike, activity_id: str, summary: dict,
+                 log: Callable[[str], None]) -> int:
+    """Rewrite an activity's description if its gear changed in Garmin Connect; 1 if it did."""
+    stored = bucket.get(activity_key(activity_id))
+    record = json.loads(stored) if stored is not None else None
+    gear = garmin.get_activity_gear(activity_id)
+    if record is None or record.get("gear") == gear:
+        return 0
+    record.update(summary=summary, gear=gear, synced_at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+    bucket.put(activity_key(activity_id), json.dumps(record, indent=1).encode(), "application/json")
+    log(f"gear changed for {activity_id}")
+    return 1
 
 
 # --- session tokens -----------------------------------------------------------------------------

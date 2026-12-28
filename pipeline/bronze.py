@@ -12,7 +12,8 @@ Layout (filled by ``pipeline.garmin_sync``):
 files the cluster sees, without signing in to Garmin (the cluster holds the only Garmin session).
 Each activity's file lands as ``<activity id>_ACTIVITY.fit``, the name ``pipeline.ingest`` reads
 the activity ID from, with its description next to it as ``<activity id>.json`` and its weather as
-``<activity id>.weather.json`` (fetched whenever the local copy differs, as it may arrive later). When Garmin has
+``<activity id>.weather.json`` (both fetched whenever the local copy differs: weather may arrive later, and
+the description is rewritten when the ride's gear is corrected in Garmin Connect). When Garmin has
 served more than one file for an activity, the newest is pulled. Files already present with the
 same content are not downloaded again, and every download is checked against its hash.
 
@@ -72,6 +73,17 @@ def newest_files(bucket: ReadableBucket) -> dict[str, dict]:
     return newest
 
 
+def _same(path: Path, listed: dict) -> bool:
+    """Whether a local copy matches a listed object: by its ETag (the MD5 of a single-part
+    upload) when the listing has one, else by size."""
+    if not path.exists():
+        return False
+    data = path.read_bytes()
+    if listed.get("etag"):
+        return hashlib.md5(data).hexdigest() == listed["etag"]  # noqa: S324 - a content check, not security
+    return len(data) == listed["size"]
+
+
 def _write(path: Path, data: bytes) -> None:
     temporary = path.with_name(path.name + ".part")
     temporary.write_bytes(data)
@@ -80,8 +92,9 @@ def _write(path: Path, data: bytes) -> None:
 
 def pull(bucket: ReadableBucket, destination: Path, log: Callable[[str], None] = print) -> dict[str, int]:
     destination.mkdir(parents=True, exist_ok=True)
-    counts = {"activities": 0, "pulled": 0, "unchanged": 0, "weather": 0}
+    counts = {"activities": 0, "pulled": 0, "unchanged": 0, "weather": 0, "described": 0}
     weather_sizes = {o["key"]: o["size"] for o in bucket.objects(WEATHER_PREFIX)}
+    descriptions = {o["key"]: o for o in bucket.objects(ACTIVITY_PREFIX)}
     for activity_id in sorted(newest_files(bucket)):
         key = weather_key(activity_id)
         target = destination / f"{activity_id}.weather.json"
@@ -96,6 +109,13 @@ def pull(bucket: ReadableBucket, destination: Path, log: Callable[[str], None] =
         target = destination / f"{activity_id}_ACTIVITY.fit"
         if target.exists() and hashlib.sha256(target.read_bytes()).hexdigest() == sha256:
             counts["unchanged"] += 1
+            description_target = destination / f"{activity_id}.json"
+            listed = descriptions.get(activity_key(activity_id))
+            if listed is not None and not _same(description_target, listed):
+                description = bucket.get(listed["key"])
+                if description is not None:
+                    _write(description_target, description)
+                    counts["described"] += 1
             continue
         data = bucket.get(item["key"])
         if data is None or hashlib.sha256(data).hexdigest() != sha256:

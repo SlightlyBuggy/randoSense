@@ -133,7 +133,8 @@ def ingest_activity(
         if db is None:
             result.steps["setup"] = "skipped (no database)"
         else:
-            resolved = ride_setup.resolve_ride(db, run_directory)
+            gear = ride_setup.garmin_gear(ride_setup.description_path(fit_path, result.activity_id))
+            resolved = ride_setup.resolve_ride(db, run_directory, gear=gear)
             changed = ride_setup.write_ride_setup(run_directory, resolved)
             if resolved["status"] == "held":
                 result.steps["setup"] = f"HELD: {resolved['reason']}"

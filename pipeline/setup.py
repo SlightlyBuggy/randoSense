@@ -15,6 +15,11 @@ Examples:
     python -m pipeline.setup wheel-suspension dumont rear swing-arm --pivot-mm 450
     python -m pipeline.setup install-sensor xiao-1 dumont --location "rear swing arm" \\
         --method "removable clamp" --axle rear --axle-mm 95 --attached-to wheel-side
+    python -m pipeline.setup gear cruz --name "Cruz Q45"    # rides on that Garmin gear are on cruz
+
+A ride's bike comes from its Garmin gear (``pipeline.ride_setup``), so moving the sensor between
+bikes needs no record: each bike keeps the mount last recorded on it with install-sensor. Record
+install-sensor only for a new mount on a bike.
 
 Distances from an axle are horizontal, in mm, positive toward the front of the bike.
 
@@ -242,6 +247,10 @@ def run(conn: psycopg.Connection, args: argparse.Namespace) -> str:
                 (args.bike, args.position, at, db_word(args.type), args.pivot_mm),
             )
         return f"{args.bike} {args.position.replace('_', ' ')}: {args.type}{note}"
+    if command == "gear":
+        conn.execute("SELECT setup.set_garmin_gear(%s, %s, %s)", (args.bike, args.uuid, args.name))
+        linked = " and ".join(f'{label} {value}' for label, value in (("UUID", args.uuid), ("name", args.name)) if value)
+        return f"{args.bike}: Garmin gear {linked or 'cleared'}"
     if command == "remove-sensor":
         conn.execute("SELECT setup.remove_sensor(%s, %s)", (args.sensor, at))
         return f"{args.sensor} removed"
@@ -345,6 +354,11 @@ def build_parser() -> argparse.ArgumentParser:
         sub.add_argument("type", choices=SUSPENSION_TYPES)
         sub.add_argument("--pivot-mm", type=Decimal,
                          help="swing arm only: horizontal distance from the axle to the pivot, positive toward the front")
+    gear = command("gear", "link a bike to its Garmin Connect gear, which says which bike a ride was on")
+    gear.add_argument("bike")
+    gear.add_argument("uuid", nargs="?", help="the gear's UUID (from a ride's bronze description); omit to clear")
+    gear.add_argument("--name", help='the gear\'s name as Garmin Connect shows it, e.g. "Cruz Q45": matches rides '
+                                     "until the UUID is linked")
     remove = command("remove-sensor", "take a sensor off its bike")
     remove.add_argument("sensor")
 

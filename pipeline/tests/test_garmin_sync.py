@@ -92,8 +92,12 @@ class FakeGarmin:
         self.downloads.append(activity_id)
         return zipped(f"{activity_id}_ACTIVITY.fit", self.files[activity_id])
 
+    gear = [{"displayName": "Dumont"}]
+    gear_calls: list = []
+
     def get_activity_gear(self, activity_id):
-        return [{"displayName": "Dumont"}]
+        self.gear_calls = self.gear_calls + [activity_id]
+        return self.gear
 
     weather_down = False
     weather_calls: list = []
@@ -151,6 +155,24 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(garmin.weather_calls, ["101", "101"])  # not fetched again once stored
         self.assertNotIn(weather_key("101"), [k for k in bucket.list("activities/")])
 
+    def test_gear_corrected_in_garmin_connect_reaches_the_description(self) -> None:
+        garmin, bucket = FakeGarmin({"101": fit_bytes(b"one")}), FakeBucket()
+        self.run_sync(garmin, bucket)
+        self.assertEqual(self.run_sync(garmin, bucket)["regeared"], 0)  # unchanged gear: not rewritten
+        garmin.gear = [{"displayName": "Cruz Q45"}]
+        counts = self.run_sync(garmin, bucket)
+        self.assertEqual((counts["regeared"], counts["unchanged"]), (1, 1))
+        record = json.loads(bucket.data[activity_key("101")])
+        self.assertEqual(record["gear"], [{"displayName": "Cruz Q45"}])
+        self.assertEqual(record["fit"], bucket.list("fit/101/"))
+
+    def test_gear_is_not_rechecked_for_old_rides(self) -> None:
+        garmin, bucket = FakeGarmin({"101": fit_bytes(b"one")}), FakeBucket()
+        self.run_sync(garmin, bucket)
+        garmin.gear_calls = []
+        sync(garmin, bucket, garmin.download_activity, today=date(2027, 1, 30), log=lambda _: None)
+        self.assertEqual(garmin.gear_calls, [])
+
     def test_describes_a_file_stored_before_a_crash(self) -> None:
         ride = fit_bytes(b"ride")
         garmin, bucket = FakeGarmin({"101": ride}), FakeBucket()
@@ -185,6 +207,18 @@ class PullTests(unittest.TestCase):
             bucket.gets.clear()
             counts = pull(bucket, local, log=lambda _: None)
             self.assertEqual((counts["pulled"], counts["unchanged"], bucket.gets), (0, 2, []))
+
+    def test_a_rewritten_description_is_pulled_again(self) -> None:
+        garmin, bucket = FakeGarmin({"101": fit_bytes(b"one")}), FakeBucket()
+        sync(garmin, bucket, garmin.download_activity, today=date(2026, 12, 15), log=lambda _: None)
+        with tempfile.TemporaryDirectory() as temp:
+            local = Path(temp) / "bronze"
+            pull(bucket, local, log=lambda _: None)
+            garmin.gear = [{"displayName": "Cruz Q45"}]
+            sync(garmin, bucket, garmin.download_activity, today=date(2026, 12, 15), log=lambda _: None)
+            counts = pull(bucket, local, log=lambda _: None)
+            self.assertEqual((counts["pulled"], counts["described"]), (0, 1))
+            self.assertEqual(json.loads((local / "101.json").read_text())["gear"], [{"displayName": "Cruz Q45"}])
 
     def test_refuses_a_download_that_does_not_match_its_hash(self) -> None:
         bucket = FakeBucket()
