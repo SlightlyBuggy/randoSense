@@ -20,6 +20,11 @@ steady wind). This module checks each of the owner's power rides for that:
   reported as needing the mass.
 - the steady wind that best explains the ride, and Garmin's weather report for it (a nearby
   station's observation, ``weather/<activity id>.json`` in bronze).
+- air density at every record, from the road's elevation (standard atmosphere) and the Edge's
+  temperature once it has settled to the outside air (``settle_temperatures``, the roughness
+  model's rule); readings before that take the settled value. The page shows each ride's mean
+  density and temperature beside the station's temperature: the Edge has read 2–5 °C warmer,
+  which would put CdA about 1.5% high.
 - the share of usable distance on roads ridden in both directions during the ride.
 
 A ride is a *candidate* when CdA is pinned within ``MAX_CDA_RANGE``, both values are physical,
@@ -38,13 +43,13 @@ import random
 import sqlite3
 from array import array
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from pipeline import contrib
+from pipeline import contrib, roughness_model
 from pipeline.network import Network, step_m
 
 PAGE_NAME = "calibration.html"
@@ -118,6 +123,7 @@ class Stretch:
     rho: list[float]
     headings: list[float]
     dts: list[float]
+    temps: list[float] = field(default_factory=list)  # °C, settled, where the Edge read one
 
     @property
     def speed(self) -> float:
@@ -152,8 +158,24 @@ def ride_records(run: Path, network: Network, profiles: Profiles) -> list[dict[s
     return records
 
 
+def settle_temperatures(records: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The records with the Edge's readings from before it settled to the outside air
+    (``roughness_model.settle_point``) replaced by the settled value."""
+    readings = [(r["t"], r["temp"]) for r in records if r["temp"] is not None]
+    settled_at, value = roughness_model.settle_point(readings)
+    if value is None:
+        return list(records)
+    return [{**r, "temp": value} if r["t"] < settled_at and r["temp"] is not None else r for r in records]
+
+
+def air_density(z_m: float, temperature_c: float) -> float:
+    """Dry air at the standard-atmosphere pressure for the elevation, kg/m³."""
+    return 101325 * (1 - 2.25577e-5 * z_m) ** 5.25588 / (R_AIR * (temperature_c + 273.15))
+
+
 def stretches(records: Sequence[dict[str, Any]]) -> tuple[list[Stretch], int]:
     """Usable 60 s stretches, and the number of braking steps seen."""
+    records = settle_temperatures(records)
     n = len(records)
     headings = [math.nan] * n
     for i in range(1, n):
@@ -165,8 +187,7 @@ def stretches(records: Sequence[dict[str, Any]]) -> tuple[list[Stretch], int]:
 
     def rho(r: dict[str, Any]) -> float:
         z = r["z"] if r["z"] is not None else 300.0
-        temp = r["temp"] if r["temp"] is not None else 15.0
-        return 101325 * (1 - 2.25577e-5 * z) ** 5.25588 / (R_AIR * (temp + 273.15))
+        return air_density(z, r["temp"] if r["temp"] is not None else 15.0)
 
     ok, braking = [False] * n, 0
     for i in range(1, n):
@@ -193,6 +214,7 @@ def stretches(records: Sequence[dict[str, Any]]) -> tuple[list[Stretch], int]:
                 ds=records[j]["d"] - records[i]["d"],
                 stroke_ids=frozenset(r["stroke"] for r in span if r["stroke"] is not None),
                 speeds=[r["v"] for r in span], rho=[rho(r) for r in span],
+                temps=[r["temp"] for r in span if r["temp"] is not None],
                 headings=[h if math.isfinite(h) else 0.0 for h in headings[i + 1:j + 1]], dts=[1.0] * len(span)))
             i = j
         else:
@@ -299,6 +321,16 @@ def garmin_wind(weather: dict[str, Any] | None) -> dict[str, Any] | None:
     return out
 
 
+def garmin_temperature_c(weather: dict[str, Any] | None) -> float | None:
+    """The station's temperature in °C. Like the wind it follows the account's units: °F unless
+    ``tempUnit`` says Celsius."""
+    if not weather or weather.get("temp") is None:
+        return None
+    unit = str(weather.get("tempUnit") or "f").lower()
+    value = float(weather["temp"])
+    return round(value if unit.startswith("c") else (value - 32) / 1.8, 1)
+
+
 def assess(run: Path, network: Network, profiles: Profiles, weather: dict[str, Any] | None) -> dict[str, Any] | None:
     """The calibration check for one run, or None if it is not a power ride."""
     manifest = json.loads((run / "manifest.json").read_text(encoding="utf-8"))
@@ -326,8 +358,12 @@ def assess(run: Path, network: Network, profiles: Profiles, weather: dict[str, A
                 "reasons": ["CdA not pinned down (one steady speed: drag and rolling resistance inseparable)"]}
     crr, cda, _ = fitted
     rho = sum(sum(s.rho) for s in items) / sum(len(s.rho) for s in items)
+    temps = [t for s in items for t in s.temps]
     speeds = [s.speed for s in items]
     result.update({
+        "air": {"density_kg_m3": round(rho, 3),
+                "temperature_c": round(sum(temps) / len(temps), 1) if temps else None,
+                "garmin_temperature_c": garmin_temperature_c(weather)},
         "speed_mph_10_90": [round(percentile(speeds, 0.1) * MPH_PER_M_S, 1), round(percentile(speeds, 0.9) * MPH_PER_M_S, 1)],
         "crr": round(crr, 4), "crr_90": [round(percentile(crrs, 0.05), 4), round(percentile(crrs, 0.95), 4)],
         "cda": round(cda, 3), "cda_90": [round(percentile(cdas, 0.05), 3), round(percentile(cdas, 0.95), 3)],
@@ -410,13 +446,23 @@ def render(rides: Sequence[dict[str, Any]]) -> str:
                   f"speeds {r['speed_mph_10_90'][0]}–{r['speed_mph_10_90'][1]} mph" if "speed_mph_10_90" in r else "",
                   f"{r['both_ways']:.0%} of it both ways" if "both_ways" in r else "",
                   f"mass {r['mass_kg']:.1f} kg" if r["mass_kg"] is not None else "no mass recorded"]
+        air = r.get("air")
+        air_text = ""
+        if air:
+            air_text = f"air {air['density_kg_m3']:.3f} kg/m³"
+            if air["temperature_c"] is not None:
+                air_text += f" at {air['temperature_c']:.1f} °C (Edge"
+                if air["garmin_temperature_c"] is not None:
+                    air_text += f"; station {air['garmin_temperature_c']:.1f} °C"
+                air_text += ")"
         rows.append(f"""<tr class="{cls}"><td><strong>{html.escape(r['started'])}</strong><br>
           <small>{html.escape(r['activity_id'])}</small></td>
           <td><span class="status">{status}</span><br><small>{html.escape('; '.join(r['reasons']) or 'all checks pass')}</small></td>
           <td>{html.escape(', '.join(d for d in detail if d))}<br><small>{html.escape(fitted)}</small></td>
           <td><small>{html.escape(wind_text(r['garmin_wind'], 'Garmin'))}<br>
-          {html.escape(wind_text(r.get('ride_wind'), 'From the ride'))}</small></td></tr>""")
-    body = "\n".join(rows) or '<tr><td colspan="4">No power rides yet.</td></tr>'
+          {html.escape(wind_text(r.get('ride_wind'), 'From the ride'))}</small></td>
+          <td><small>{html.escape(air_text)}</small></td></tr>""")
+    body = "\n".join(rows) or '<tr><td colspan="5">No power rides yet.</td></tr>'
     return f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex"><title>randoSense: calibration rides (private)</title>
@@ -437,8 +483,9 @@ def render(rides: Sequence[dict[str, Any]]) -> str:
 together at one speed. A calibration ride separates them: a wide spread of steady speeds, and light wind or the
 same road ridden both ways. CdA counts as pinned down when its 90% range is {MAX_CDA_RANGE} m² or less; wind
 counts as light at {MAX_WIND_M_S * MPH_PER_M_S:.0f} mph or less at Garmin's station, or as cancelled when
-{MIN_BOTH_WAYS:.0%} of the distance is on roads ridden both ways.</p>
-<table><thead><tr><th>Ride</th><th>Verdict</th><th>Data</th><th>Wind</th></tr></thead>
+{MIN_BOTH_WAYS:.0%} of the distance is on roads ridden both ways. Air density comes from each record's road
+elevation and the Edge's temperature once it has settled to the outside air.</p>
+<table><thead><tr><th>Ride</th><th>Verdict</th><th>Data</th><th>Wind</th><th>Air</th></tr></thead>
 <tbody>{body}</tbody></table>
 </main></body></html>
 """

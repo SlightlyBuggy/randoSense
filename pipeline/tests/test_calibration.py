@@ -21,7 +21,7 @@ RHO_15C = 101325 * (1 - 2.25577e-5 * 100.0) ** 5.25588 / (287.05 * 288.15)
 
 
 def write_power_ride(root: Path, activity_id: str, speed_at, *, mass: float | None = MASS, power_noise: float = 0.0,
-                     seconds: int = 1800, seed: int = 3) -> Path:
+                     seconds: int = 1800, seed: int = 3, temperature_at=lambda t: 15) -> Path:
     """Back and forth along the level test trail at ``speed_at(t)`` m/s, with the power the model
     needs (plus optional noise), one record a second."""
     rng = random.Random(seed)
@@ -43,7 +43,8 @@ def write_power_ride(root: Path, activity_id: str, speed_at, *, mass: float | No
         power = max(0.0, power * (1 + rng.gauss(0, power_noise)))
         stamp = (start + timedelta(seconds=t)).strftime("%Y-%m-%dT%H:%M:%SZ")
         silver.append({"timestamp": stamp, "latitude_deg": 0.0, "longitude_deg": x / DEG_M, "speed_m_s": v,
-                       "power_w": round(power, 2), "distance_m": round(distance, 3), "temperature_c": 15})
+                       "power_w": round(power, 2), "distance_m": round(distance, 3),
+                       "temperature_c": temperature_at(t)})
         matched.append({"timestamp": stamp, "way_id": 10, "matched_latitude_deg": 0.0, "matched_longitude_deg": x / DEG_M})
         x += direction * v
         distance += v
@@ -134,6 +135,25 @@ class CalibrationTests(unittest.TestCase):
         run = write_power_ride(self.root, "c2-20261222T150000Z", lambda t: 5.0)
         results, _ = self.check(run)
         self.assertEqual(results["power_rides"], 0)
+
+    def test_air_density_uses_the_settled_temperature(self) -> None:
+        # The Edge starts 10 °C warm (kept indoors) and reaches the 15 °C outside air after 5 minutes.
+        run = write_power_ride(self.root, "205", lambda t: 3.5 if (t // 120) % 2 == 0 else 7.5, power_noise=0.02,
+                               temperature_at=lambda t: 25 if t < 300 else 15)
+        _, ride = self.check(run, {**self.calm, "temp": 50})
+        self.assertEqual(ride["air"]["temperature_c"], 15.0)
+        self.assertAlmostEqual(ride["air"]["density_kg_m3"], RHO_15C, delta=0.002)
+        self.assertEqual(ride["air"]["garmin_temperature_c"], 10.0)  # 50 °F
+        self.assertAlmostEqual(ride["cda"], CDA, delta=0.05)
+        page = (self.root / "gold" / calibration.PAGE_NAME).read_text()
+        self.assertIn("at 15.0 °C (Edge; station 10.0 °C)", page)
+
+    def test_air_density_follows_the_temperature(self) -> None:
+        cold, warm = calibration.air_density(300, -5), calibration.air_density(300, 25)
+        self.assertAlmostEqual(cold / warm, 298.15 / 268.15, places=6)
+        self.assertGreater(calibration.air_density(0, 15), calibration.air_density(1000, 15))
+        self.assertIsNone(calibration.garmin_temperature_c({}))
+        self.assertEqual(calibration.garmin_temperature_c({"temp": 20, "tempUnit": "C"}), 20.0)
 
     def test_garmin_wind_units(self) -> None:
         self.assertEqual(calibration.garmin_wind({"windSpeed": 10, "windDirection": 90, "windGust": 20}),
