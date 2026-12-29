@@ -89,7 +89,8 @@ class MigrationTests(DatabaseTestCase):
         from pipeline.db.migrate import migrate
 
         self.assertEqual(self.applied, ["0001_setup", "0002_garage_role", "0003_sensor_placement", "0004_pipeline_role",
-                                        "0005_contributors", "0006_backfill_load", "0007_garmin_gear"])
+                                        "0005_contributors", "0006_backfill_load", "0007_garmin_gear", "0008_bike_hold",
+                                        "0009_rename_bike"])
         self.assertEqual(migrate(self.conn), [])
 
     def test_refuses_an_edited_migration(self) -> None:
@@ -332,6 +333,17 @@ class PlacementTests(DatabaseTestCase):
                  " 'rear', -6, 'wheel_side', at_time => %s)", ts("2026-12-13T00:00:00"))
         self.assertEqual(self.sensor("2026-12-13T12:00:00")["wheel_motion_ratio"], 1.011)
 
+    def test_renaming_a_bike_keeps_its_history(self) -> None:
+        before = self.one("SELECT setup.resolve_setup(%s, %s)", "dumont", ts("2026-12-12T00:00:00"))
+        self.sql("SELECT setup.rename_bike('dumont', ' Catrike Dumont ')")
+        after = self.one("SELECT setup.resolve_setup(%s, %s)", "Catrike Dumont", ts("2026-12-12T00:00:00"))
+        self.assertEqual((after["bike"], after["wheels"], after["sensors"]),
+                         ("Catrike Dumont", before["wheels"], before["sensors"]))
+        with self.assertRaises(errors.NoDataFound):
+            self.sql("SELECT setup.rename_bike('dumont', 'again')")
+        with self.assertRaises(errors.InvalidParameterValue):
+            self.sql("SELECT setup.rename_bike('Catrike Dumont', ' ')")
+
     def test_placement_needs_axle_and_attachment(self) -> None:
         with self.assertRaises(errors.InvalidParameterValue):
             self.sql("SELECT setup.install_sensor('xiao-1', 'dumont', 'rear', 'clamp', NULL, 10, 'frame')")
@@ -442,6 +454,7 @@ class PipelineRoleTests(DatabaseTestCase):
             "INSERT INTO setup.bikes (name) VALUES ('stolen')",
             "UPDATE setup.tire_pressure SET pressure_psi = 10",
             "SELECT setup.set_garmin_gear('dumont', 'stolen')",
+            "SELECT setup.hold_bike('dumont', 'stolen')",
         ):
             with self.subTest(statement=statement), self.assertRaises(errors.InsufficientPrivilege):
                 self.pipeline.execute(statement)

@@ -25,7 +25,8 @@ ID the firmware reports (DESIGN.md). The bike is, in order:
    gear's UUID, or its name until the UUID is linked). One sensor moves between bikes without the
    move being recorded: a ride on a bike's gear had the sensor on that bike, at the mount it last
    had there (``setup.resolve_ride_setup``). Held if the gear is linked to no bike, or the sensor
-   was never mounted on that bike;
+   was never mounted on that bike; also held, with its setup still recorded, while its bike is held
+   (``setup.hold_bike``: a new bike's rides stay off the map until their effect is checked);
 3. otherwise (no gear, as on contributors' uploads), the bike the sensor was installed on at the
    start.
 
@@ -181,6 +182,13 @@ def resolve_ride(
             "record one with install-sensor"))
         return result
     result.update(setup=setup, setup_fingerprint=fingerprint(setup))
+    hold = conn.execute(
+        "SELECT hold_reason FROM setup.bikes WHERE name = %s AND contributor_id = setup.acting_contributor()",
+        (result["bike"],),
+    ).fetchone()
+    if hold is not None and hold[0]:
+        # The setup stays recorded, so the ride can still be analysed locally.
+        result.update(status="held", reason=f"{result['bike']} is held off the map: {hold[0]}")
     return result
 
 

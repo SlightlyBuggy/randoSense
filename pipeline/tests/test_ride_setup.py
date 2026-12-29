@@ -239,6 +239,20 @@ class GarminGearTests(DatabaseTestCase):
         [(_, result, _)] = resolve_runs(self.conn, [run], bronze_directory=bronze)
         self.assertEqual(result["bike_source"], "garmin_gear")
 
+    def test_a_held_bikes_rides_are_held_with_their_setup(self) -> None:
+        self.mount_on_q45("2026-12-28T09:00:00")
+        self.sql("SELECT setup.hold_bike('q45', 'new bike, not checked yet')")
+        run = make_run(self.root, "cruz1", "2026-12-29T15:00:00Z")
+        result = resolve_ride(self.conn, run, gear=CRUZ_GEAR)
+        self.assertEqual((result["status"], result["bike"]), ("held", "q45"))
+        self.assertIn("q45 is held off the map: new bike", result["reason"])
+        self.assertEqual(result["setup"]["sensors"][0]["axle_offset_mm"], -6)
+        self.assertIsNotNone(result["setup_fingerprint"])
+        dumont = resolve_ride(self.conn, make_run(self.root, "ride1", "2026-12-11T20:56:22Z"), gear=DUMONT_GEAR)
+        self.assertEqual(dumont["status"], "resolved")
+        self.sql("SELECT setup.hold_bike('q45', NULL)")
+        self.assertEqual(resolve_ride(self.conn, run, gear=CRUZ_GEAR)["status"], "resolved")
+
     def test_contributors_bikes_are_not_matched_for_the_owner(self) -> None:
         friend = self.one("SELECT setup.add_contributor('friend@example.com')")
         with self.conn.transaction():

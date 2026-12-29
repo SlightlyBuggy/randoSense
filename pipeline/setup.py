@@ -251,6 +251,15 @@ def run(conn: psycopg.Connection, args: argparse.Namespace) -> str:
         conn.execute("SELECT setup.set_garmin_gear(%s, %s, %s)", (args.bike, args.uuid, args.name))
         linked = " and ".join(f'{label} {value}' for label, value in (("UUID", args.uuid), ("name", args.name)) if value)
         return f"{args.bike}: Garmin gear {linked or 'cleared'}"
+    if command == "rename-bike":
+        conn.execute("SELECT setup.rename_bike(%s, %s)", (args.bike, args.new_name))
+        return f'{args.bike} is now "{args.new_name}"'
+    if command == "hold":
+        conn.execute("SELECT setup.hold_bike(%s, %s)", (args.bike, args.reason))
+        return f"{args.bike}: rides held off the map ({args.reason})"
+    if command == "release":
+        conn.execute("SELECT setup.hold_bike(%s, NULL)", (args.bike,))
+        return f"{args.bike}: rides back on the map from the next update"
     if command == "remove-sensor":
         conn.execute("SELECT setup.remove_sensor(%s, %s)", (args.sensor, at))
         return f"{args.sensor} removed"
@@ -359,6 +368,14 @@ def build_parser() -> argparse.ArgumentParser:
     gear.add_argument("uuid", nargs="?", help="the gear's UUID (from a ride's bronze description); omit to clear")
     gear.add_argument("--name", help='the gear\'s name as Garmin Connect shows it, e.g. "Cruz Q45": matches rides '
                                      "until the UUID is linked")
+    rename = command("rename-bike", "rename a bike (its history is kept)")
+    rename.add_argument("bike")
+    rename.add_argument("new_name")
+    hold = command("hold", "keep a bike's rides off the map and model (still in silver, for analysis)")
+    hold.add_argument("bike")
+    hold.add_argument("reason", help='e.g. "new bike, effect on the model not checked yet"')
+    release = command("release", "put a held bike's rides back on the map")
+    release.add_argument("bike")
     remove = command("remove-sensor", "take a sensor off its bike")
     remove.add_argument("sensor")
 
