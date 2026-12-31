@@ -39,8 +39,12 @@ from pipeline.heatmap import DEFAULT_BAND, ride_contributor, ride_passes, run_ac
 from pipeline.roughness_model import (
     MAX_GRADE,
     MIN_GRADE_SEGMENTS,
+    MIN_PRESSURE_LEVELS,
+    MIN_PRESSURE_SWITCHES,
+    MIN_RIDES_PER_PRESSURE,
     MIN_TEMPERATURE_ACTIVITIES,
     MIN_TEMPERATURE_SPAN_C,
+    REFERENCE_PRESSURE_PSI,
     REFERENCE_SPEED_M_S,
     REFERENCE_TEMPERATURE_C,
     ConditionFit,
@@ -48,6 +52,7 @@ from pipeline.roughness_model import (
     fit_conditions,
     has_settled_temperature,
     known_offset,
+    fit_group,
     segment_key,
     temperature_usable,
     weighted_mean,
@@ -71,10 +76,8 @@ MIN_BLOCK_PASSES = 20
 # pressure, that ride's day-to-day difference would pass for the pressure's effect. It also needs
 # the pressures to alternate in time: with every ride at one pressure before every ride at the
 # other, anything else that changed in between (the mount settling, the season) would pass for it.
-# Until the effect is clear (``pressure_check``) the page reports what has been collected.
-MIN_PRESSURE_LEVELS = 2
-MIN_RIDES_PER_PRESSURE = 3
-MIN_PRESSURE_SWITCHES = 2  # changes of pressure from one ride to the next, in ride order
+# Until the effect is clear (``pressure_check``) the page reports what has been collected. The
+# model itself fits the term under the same rule (MIN_PRESSURE_LEVELS etc. in roughness_model).
 MPH_PER_M_S = 2.236936
 METERS_PER_MILE = 1609.344
 # Silver columns that carry a Packet v1 reading; a record with either counts as collecting data.
@@ -105,16 +108,21 @@ def deviation_rows(passes: Sequence[dict[str, Any]], fit: ConditionFit) -> list[
     """The rows the fit was made from: each pass at a spot ridden more than once, as its
     difference from the other passes there (ln speed, °C, ln vibration), with its ride."""
     use_temperature = fit.temperature_coef is not None
+    use_pressure = fit.pressure_coef is not None
     if use_temperature:
         passes = [p for p in passes if has_settled_temperature(p)]
-    segments: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    if use_pressure:
+        passes = [p for p in passes if p.get("pressure_psi")]
+    segments: dict[tuple[str, str | None], list[dict[str, Any]]] = defaultdict(list)
     for p in passes:
-        segments[segment_key(p)].append(p)
+        segments[fit_group(p)].append(p)
     rows = []
     for group in segments.values():
         if len(group) < 2:
             continue
-        for p, (x, y, weight) in zip(group, within_segment_deviations(group, use_temperature)):
+        for p, (x, y, weight) in zip(group, within_segment_deviations(group, use_temperature, use_pressure)):
+            # The pressure term is taken out of the vibration, so the charts show speed and temperature.
+            y -= fit.pressure_coef * x[-1] if use_pressure else 0.0
             rows.append({"activity_id": p["activity_id"], "speed": x[0],
                          "temperature": x[1] if use_temperature else 0.0, "vibration": y,
                          "weight": weight, "temperature_c": p.get("temperature_c"),
@@ -249,7 +257,7 @@ def pressure_fit(passes: Sequence[dict[str, Any]], pressure_of: dict[str, float]
 
     segments: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for p in passes:
-        segments[segment_key(p)].append(p)  # one direction at a time, like the speed fit
+        segments[fit_group(p)].append(p)  # one direction and one setup at a time, like the speed fit
     rows, owners = [], []
     for group in segments.values():
         if len({pressure_of[p["activity_id"]] for p in group}) < 2:
@@ -404,9 +412,11 @@ def summarize(passes: Sequence[dict[str, Any]], setups: dict[Path, dict[str, Any
             "grade_coef": rounded(fit.grade_coef, 5),
             "grade_coef_range": ([rounded(min(spread["grade"]), 5), rounded(max(spread["grade"]), 5)]
                                  if spread["grade"] else None),
+            "pressure_coef": rounded(fit.pressure_coef, 5),
+            "setups": 1 + len(fit.setup_factors),
         },
         "reference": {"speed_m_s": REFERENCE_SPEED_M_S, "speed_mph": round(REFERENCE_SPEED_M_S * MPH_PER_M_S, 1),
-                      "temperature_c": REFERENCE_TEMPERATURE_C},
+                      "temperature_c": REFERENCE_TEMPERATURE_C, "pressure_psi": REFERENCE_PRESSURE_PSI},
         "grade_rule": {"segments": MIN_GRADE_SEGMENTS, "max_grade": MAX_GRADE},
         "temperature_rule": {"rides": MIN_TEMPERATURE_ACTIVITIES, "span_c": MIN_TEMPERATURE_SPAN_C,
                              "negligible_pct_per_10c": NEGLIGIBLE_PCT_PER_10C, "negligible_span_c": NEGLIGIBLE_SPAN_C,
@@ -603,7 +613,8 @@ def pressure_finding(data: dict[str, Any]) -> tuple[str, str]:
     return f"{pct(check['effect'])} at {low} vs {high}", ((spread[:1].upper() + spread[1:] + "." if spread else "")
                                                            + (f" Allowing for a drift over time, {pct(min(drift))} to "
                                                               f"{pct(max(drift))}." if drift else "")
-                                                           + " Clear enough to add to the model next.")
+                                                           + (" In the model." if data["fit"].get("pressure_coef") is not None
+                                                              else " Clear enough to add to the model next."))
 
 
 def temperature_chart(data: dict[str, Any]) -> str:
@@ -665,6 +676,17 @@ def render_page(data: dict[str, Any]) -> str:
     known = [p for p in data["pressures"] if p["psi"] is not None]
     pressure_value = ", ".join(f"{p['rides']} at {p['psi']:g} psi" for p in known) or "none recorded"
     pressure_value_tile, pressure_note = pressure_finding(data)
+    in_model = fit.get("pressure_coef") is not None
+    if in_model:
+        pressure_note = pressure_note.removesuffix(" In the model.").rstrip()
+        pressure_note += f" In the model: corrected on the map to {ref['pressure_psi']:g} psi."
+    pressure_term = (f'<span>+ <i>d</i> · ln(<i>pressure</i> / {ref["pressure_psi"]:g} psi)</span> ' if in_model else "")
+    setup_term = '<span>+ <i>u</i><sub>setup</sub></span> ' if fit.get("setups", 1) > 1 else ""
+    reference_text = (f"{ref['speed_mph']:g} mph and {ref['temperature_c']:g} °C on the level"
+                      + (f", tire at {ref['pressure_psi']:g} psi" if in_model else ""))
+    pressure_text = (f" Tire pressure on the sensor's axle is a term too, once rides cover several pressures"
+                     f" (at least {data['pressure_rule']['rides']} rides at each of {data['pressure_rule']['levels']},"
+                     f" switched back and forth): a firmer tire passes more of the road through." if in_model else "")
     pressure_rows = "".join(
         f"<tr><td>{'%g psi' % p['psi'] if p['psi'] is not None else 'not recorded'}</td>"
         f"<td>{p['rides']}</td><td>{p['passes']:,}</td></tr>" for p in data["pressures"])
@@ -762,11 +784,11 @@ def render_page(data: dict[str, Any]) -> str:
     <div class="equation"><span>ln(<i>RMS</i>) =</span> <span>ln(<i>roughness</i><sub>segment</sub>)</span>
       <span>+ ln(<i>motion ratio</i>)</span> <span>+ <i>b</i> · ln(<i>speed</i> / {ref['speed_mph']:g} mph)</span>
       <span>+ <i>c</i> · (<i>temperature</i> − {ref['temperature_c']:g} °C)</span> <span>+ <i>k</i> · <i>grade</i></span>
-      <span>+ <i>noise</i></span></div>
+      {pressure_term}{setup_term}<span>+ <i>noise</i></span></div>
     <p class="muted">Vibration multiplies rather than adds: going faster or riding in the cold scales the reading by a
       percentage, whatever the road. In logarithms those factors become terms that add, so one linear fit finds
-      them all, and a segment's roughness is what is left after the others are taken out. The map shows roughness
-      at {ref['speed_mph']:g} mph and {ref['temperature_c']:g} °C on the level.</p>
+      them all, and a segment's roughness is what is left after the others are taken out.{pressure_text} The map shows
+      roughness at {reference_text}.</p>
 
     <h2>Speed</h2>
     <p>Each pass is compared with the other passes over the same segment, so the road itself cancels out. Passes are

@@ -48,9 +48,13 @@ from pipeline.roughness_model import (
     MIN_TEMPERATURE_SPAN_C,
     REFERENCE_SPEED_M_S,
     REFERENCE_TEMPERATURE_C,
+    REFERENCE_PRESSURE_PSI,
     ConditionFit,
+    axle_pressure,
     fit_conditions,
     motion_ratio,
+    setup_key,
+    uncalibrated,
     segment_roughness,
     settle_point,
     weighted_mean,
@@ -86,6 +90,11 @@ CLASS_COLORS = ("#1976d2", "#3b97f3", "#3fc35d", "#fac746", "#f27617", "#e02c2c"
 # can't be mistaken for the roughness scale. The lightest step still shows on the gray basemap.
 PASS_BREAKS = (2, 3, 5, 10, 20)
 PASS_COLORS = ("#a78bdb", "#8a66cf", "#6d45bd", "#5530a3", "#3d1d82", "#26105c")
+# The private map's third view, once pipeline.energy has a fit: the extra power a segment's
+# roughness costs over the smooth reference road, in watts at the fit's speed (12 mph). Fixed
+# bounds, and one teal, light to dark (even OKLab steps), apart from the other two scales.
+POWER_BREAKS_W = (1, 2, 4, 8, 12)
+POWER_COLORS = ("#8fd3c7", "#5cbcad", "#2fa192", "#14847a", "#0b665f", "#064a45")
 # Each direction is drawn this far to the right of the way, so both stay visible.
 DIRECTION_OFFSET_M = 4.0
 # The only segment fields a public page carries. A whitelist, so a field added to the private
@@ -109,13 +118,17 @@ def load_passes(
     network_version: str,
     band: str = DEFAULT_BAND,
     motion_ratios: dict[Path, float | None] | None = None,
+    setups: dict[Path, dict[str, Any] | None] | None = None,
 ) -> list[dict[str, Any]]:
     """Usable passes from every run, in the form ``pipeline.roughness_model`` takes: log
-    values in mg as measured, with each run's motion ratio (None when not known) alongside."""
+    values in mg as measured, with each run's motion ratio, tire pressure and setup (None when
+    not known) alongside."""
     value_column = BANDS[band][0]
     passes = []
     for run_directory in run_directories:
         ratio = (motion_ratios or {}).get(run_directory)
+        setup = (setups or {}).get(run_directory)
+        pressure, hardware = axle_pressure(setup), setup_key(setup)
         settled_at, settled_value = temperature_settling(run_directory)
         with (run_directory / "segment_passes.csv").open(newline="", encoding="utf-8") as handle:
             for row in csv.DictReader(handle):
@@ -146,6 +159,8 @@ def load_passes(
                         ),
                         "log_value": float(row[value_column]) + LOG_G_TO_MG,
                         "motion_ratio": ratio,
+                        "pressure_psi": pressure,
+                        "setup_key": hardware,
                         "weight": min(float(row["segment_coverage"]), 1.0),
                         "segment_length_m": float(row["segment_length_m"] or 0) or None,
                         # Passes from before covered stretches were recorded span the segment.
@@ -397,6 +412,48 @@ def build_segments(
 
 def pass_class(passes: int) -> int:
     return sum(passes >= bound for bound in PASS_BREAKS)
+
+
+def power_class(watts: float) -> int:
+    return sum(1 for bound in POWER_BREAKS_W if watts >= bound)
+
+
+def power_labels() -> list[str]:
+    edges = POWER_BREAKS_W
+    return ([f"<{edges[0]}"] + [f"{a}–{b}" for a, b in zip(edges, edges[1:])] + [f"{edges[-1]}+"])
+
+
+def attach_energy(segments: list[dict[str, Any]], energy: dict[str, Any]) -> dict[str, Any] | None:
+    """Give each segment its extra power and energy over the reference road (``pipeline.energy``)
+    and return the summary the page shows, or None without a fitted bike. Private pages only."""
+    from pipeline import energy as energy_model
+
+    chosen = energy_model.primary(energy)
+    if chosen is None or energy.get("reference_g") is None:
+        return None
+    bike, fit = chosen
+    reference = energy["reference_g"]
+    for s in segments:
+        cost = energy_model.extra(fit, reference, s["value_mg"] / 1000)
+        s["extra_w"] = round(cost["w"], 1)
+        s["extra_kj_km"] = round(cost["n"], 2)
+        s["power_class"] = power_class(cost["w"])
+    return {
+        "bike": fit.get("label") or bike,
+        "mass_kg": round(fit["mass_kg"], 1),
+        "speed_mph": round(fit["speed_m_s"] * 2.2369363),
+        "reference_mg": round(reference * 1000),
+        "reference_pct": round(energy["reference_quantile"] * 100),
+        "slope_per_g": fit["slope_per_g"],
+        "slope_90": fit["slope_90"] or [None, None],
+        "rides": fit["rides"],
+        "crr_at_reference": fit["crr_at_reference"],
+        "per_ride": [
+            {"date": (r.get("started") or "")[:10], "km": r["km"], "extra_kj": r["extra_kj"],
+             "share_pct": r["extra_share_pct"]}
+            for r in fit["per_ride"] if r.get("extra_kj") is not None
+        ],
+    }
 
 
 def pass_labels() -> list[str]:
@@ -666,6 +723,10 @@ PAGE = """<!DOCTYPE html>
   .band-bar { height: 100%; border-radius: 0 4px 4px 0; min-width: 2px; }
   .band-pct { text-align: right; }
   .num { font-variant-numeric: tabular-nums; }
+  .energy-rides { width: 100%; border-collapse: collapse; font-size: 12px; margin-top: 4px; }
+  .energy-rides th, .energy-rides td { text-align: right; padding: 2px 0 2px 8px; }
+  .energy-rides th:first-child, .energy-rides td:first-child { text-align: left; padding-left: 0; }
+  .energy-rides th { color: #5c5c5c; font-weight: 600; }
   .muted { color: #5c5c5c; }
   .leaflet-tooltip { font: 12px/1.4 system-ui, sans-serif; }
   #impact-toggle { display: flex; align-items: center; gap: 6px; font-size: 13px; cursor: pointer; }
@@ -698,6 +759,7 @@ PAGE = """<!DOCTYPE html>
     <div class="view" id="view" role="radiogroup" aria-label="Colour segments by" hidden>
       <label><input type="radio" name="view" value="roughness" checked> Roughness</label>
       <label><input type="radio" name="view" value="passes"> Passes</label>
+      <label id="view-power" hidden><input type="radio" name="view" value="power"> Power</label>
     </div>
     <div class="scale" id="scale" aria-label="Colour scale in mg">
       <div class="range">
@@ -712,6 +774,11 @@ PAGE = """<!DOCTYPE html>
   <div id="panel-body">
     <p class="sub">__MEASURE__ (mg) normalized to __REF__. Each direction is drawn on its
     right-hand side. __SUMMARY__</p>
+    <div id="energy" hidden>
+      <p class="sub" id="energy-text"></p>
+      <table class="energy-rides"><thead><tr><th>Ride</th><th>km</th><th>extra kJ</th><th>of work</th></tr></thead>
+      <tbody id="energy-rides"></tbody></table>
+    </div>
     <div class="partial-key" id="partial-key" hidden><svg width="22" height="8"><line x1="1" y1="4" x2="21" y2="4"
       stroke="#888" stroke-width="4" stroke-dasharray="4 7" stroke-linecap="round"/></svg>partly ridden segment</div>
     <label id="impact-toggle"><input type="checkbox" checked> <span class="impact-dot"></span>
@@ -771,6 +838,10 @@ const VIEWS = {
               if (high === null) return `${low}+ passes`;
               return high - 1 === low ? `${low} pass${low === 1 ? "" : "es"}` : `${low}–${high - 1} passes`;
             } },
+  power: { classes: DATA.power_classes, breaks: DATA.power_breaks, unit: "W", classOf: s => s.power_class,
+           heading: "Segments by extra power", key: s => s.extra_w,
+           span: (low, high) => low === null ? `under ${high} W`
+             : high === null ? `${low} W and up` : `${low}–${high} W` },
 };
 for (const view of Object.values(VIEWS)) if (view.classes) { view.low = 0; view.high = view.classes.length; }
 let current = "roughness";
@@ -803,7 +874,9 @@ const describe = s => `<b>${esc(s.name || "Unnamed way")}</b><br>`
   + `<span class="num">${s.value_mg.toLocaleString()} mg</span> at ${DATA.reference}`
   + (s.partial ? `<br><span class="muted">from partial passes only</span>` : "")
   + (DATA.public ? "" : `<br><span class="muted">measured ${s.measured_mg.toLocaleString()} mg at ${s.speed_kmh} km/h · `
-  + `${s.passes} pass${s.passes === 1 ? "" : "es"} (${s.coverage} segment lengths)<br>${esc(s.id)} · ${s.first_pass.replace("T", " ").replace("Z", " UTC")}</span>`);
+  + `${s.passes} pass${s.passes === 1 ? "" : "es"} (${s.coverage} segment lengths)<br>${esc(s.id)} · ${s.first_pass.replace("T", " ").replace("Z", " UTC")}</span>`)
+  + (s.extra_w === undefined ? "" : `<br><span class="num">${s.extra_w > 0 ? "+" : ""}${s.extra_w} W</span> at `
+  + `${DATA.energy.speed_mph} mph over the smooth reference road (${s.extra_kj_km > 0 ? "+" : ""}${s.extra_kj_km} kJ/km)`);
 
 const layers = {};
 for (const s of DATA.segments) {
@@ -875,6 +948,7 @@ function showView(name) {
                             dashArray: s.partial && name === "roughness" ? "4 7" : null });
   }
   document.getElementById("bands-heading").textContent = view.heading;
+  if (DATA.energy) document.getElementById("energy").hidden = name !== "power";
   drawBands(view);
   applyFilter();
 }
@@ -916,6 +990,19 @@ rangeHigh.oninput = () => {
   rangeHigh.value = view.high;
   applyFilter();
 };
+if (DATA.energy) {
+  const e = DATA.energy;
+  document.getElementById("view-power").hidden = false;
+  document.getElementById("energy-text").textContent = `Extra rolling resistance over the smooth reference road `
+    + `(the smoothest ${e.reference_pct}% of segments, ${e.reference_mg.toLocaleString()} mg), for the ${e.bike} at `
+    + `${e.mass_kg} kg and ${e.speed_mph} mph: Crr rises ${e.slope_per_g} per g of roughness (90% range `
+    + `${e.slope_90[0]}–${e.slope_90[1]}, from ${e.rides} power rides). Crr on the reference road ${e.crr_at_reference}. `
+    + `In joules per metre the cost is the same at any speed. Each ride below: the extra energy its roads cost, `
+    + `and that as a share of the work it put in.`;
+  document.getElementById("energy-rides").innerHTML = e.per_ride.map(r =>
+    `<tr><td>${esc(r.date)}</td><td class="num">${r.km}</td><td class="num">${r.extra_kj}</td>`
+    + `<td class="num">${r.share_pct}%</td></tr>`).join("");
+}
 if (!DATA.public && DATA.pass_classes) {
   document.getElementById("view").hidden = false;
   for (const input of document.querySelectorAll("#view input")) input.onchange = () => showView(input.value);
@@ -937,6 +1024,7 @@ def render_page(
     uncorrected_count: int = 0,
     title: str = "Road roughness",
     links: Sequence[tuple[str, str]] = (),
+    energy: dict[str, Any] | None = None,
 ) -> str:
     reference = f"the axle at {REFERENCE_SPEED_M_S * 3.6:.0f} km/h (15 mph)"
     if fit.method == "none":
@@ -961,6 +1049,14 @@ def render_page(
             reference += " on the level"
             percent = (math.exp(0.01 * fit.grade_coef) - 1) * 100
             fit_text += f" Climbing effort {percent:+.1f}% per 1% of grade."
+        if fit.pressure_coef is not None:
+            reference += f", tire at {REFERENCE_PRESSURE_PSI:.0f} psi"
+            percent = (math.exp(fit.pressure_coef * math.log(1.1)) - 1) * 100
+            fit_text += f" Tire pressure {percent:+.1f}% per 10% more pressure."
+        if fit.setup_factors:
+            reference += ", as the most-ridden setup reads"
+            fit_text += " Other setups: " + ", ".join(
+                f"{(math.exp(u) - 1) * 100:+.0f}%" for u in sorted(fit.setup_factors.values())) + "."
     if uncorrected_count:
         fit_text += (
             f" {uncorrected_count} ride{'s' if uncorrected_count != 1 else ''} not scaled to the"
@@ -981,6 +1077,11 @@ def render_page(
         **({} if public else {
             "pass_classes": [{"color": c, "label": l} for c, l in zip(PASS_COLORS, pass_labels())],
             "pass_breaks": list(PASS_BREAKS),
+        }),
+        **({} if public or energy is None else {
+            "power_classes": [{"color": c, "label": l} for c, l in zip(POWER_COLORS, power_labels())],
+            "power_breaks": list(POWER_BREAKS_W),
+            "energy": energy,
         }),
         "segments": segments,
         "impacts": [] if public else list(impacts),
@@ -1022,7 +1123,7 @@ def ride_passes(
     held = sorted((s["activity_id"] if s else run_activity_id(run) or run.name) for run, s in setups.items() if is_held(run, s))
     used = {run: s for run, s in setups.items() if not is_held(run, s)}
     ratios = {run: motion_ratio(s) for run, s in used.items()}
-    passes = load_passes(list(used), network_version, band, ratios)
+    passes = load_passes(list(used), network_version, band, ratios, used)
     if network_path is not None:
         attach_grades(passes, network_path, network_version)
     return passes, used, held
@@ -1074,6 +1175,7 @@ def build_map(
     contributor: int | None = None,
     title: str = "Road roughness",
     links: Sequence[tuple[str, str]] = (),
+    energy: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Write the map. With privacy rules it is the public page (see the module docstring); with
     ``contributor``, only that rider's rides (the fit still comes from everyone's)."""
@@ -1101,6 +1203,8 @@ def build_map(
         1 for run in run_directories if setups[run] is None and run_activity_id(run) in contributing
     )
     fit = fit_conditions(passes)
+    # A setup without a factor yet (too few roads in common with the reference) is used as measured.
+    uncalibrated_rides = sorted({p["activity_id"] for p in passes if uncalibrated(p, fit)})
     rider_of = {run_activity_id(run) or run.name: ride_contributor(run, s) for run, s in setups.items()}
     riders = sorted({rider_of.get(p["activity_id"], OWNER_CONTRIBUTOR) for p in passes})
     if contributor is not None:
@@ -1117,7 +1221,9 @@ def build_map(
     else:
         impacts = load_impacts(run_directories)
     output.parent.mkdir(parents=True, exist_ok=True)
-    page = render_page(segments, fit, activity_ids, impacts, band, public, len(uncorrected), title, links)
+    # The power view (pipeline.energy's fit) is private, like the pass counts.
+    power = attach_energy(segments, energy) if energy and not public and contributor is None else None
+    page = render_page(segments, fit, activity_ids, impacts, band, public, len(uncorrected), title, links, power)
     output.write_text(page, encoding="utf-8")
     return {
         "public": public,
@@ -1137,6 +1243,9 @@ def build_map(
         "grade_coef": fit.grade_coef,
         "impact_count": len(impacts),
         "riders": riders,
+        "pressure_coef": fit.pressure_coef,
+        "setup_factors": {key: round(value, 4) for key, value in fit.setup_factors.items()},
+        "uncalibrated_activity_ids": uncalibrated_rides,
     }
 
 
@@ -1167,6 +1276,8 @@ def main(argv: Iterable[str] | None = None) -> int:
         default=Path(os.environ.get("RANDOSENSE_PRIVACY", DEFAULT_PRIVACY_PATH)),
         help=f"privacy areas and zones for --public (default: $RANDOSENSE_PRIVACY or {DEFAULT_PRIVACY_PATH})",
     )
+    parser.add_argument("--energy", type=Path, default=None,
+                        help="pipeline.energy's energy.json, for the private map's power view")
     parser.add_argument("-o", "--output", type=Path, default=None)
     args = parser.parse_args(argv)
     from pipeline.ingest import find_network
@@ -1176,7 +1287,8 @@ def main(argv: Iterable[str] | None = None) -> int:
         privacy = load_privacy_rules(args.privacy) if args.public else None
         if args.output is None:
             args.output = DEFAULT_PUBLIC_OUTPUT if args.public else Path("pipeline/output/heatmap.html")
-        summary = build_map(network_path, args.run_directories, args.output, args.band, privacy)
+        power = json.loads(args.energy.read_text(encoding="utf-8")) if args.energy else None
+        summary = build_map(network_path, args.run_directories, args.output, args.band, privacy, energy=power)
     except (OSError, ValueError, KeyError) as error:
         parser.error(str(error))
     if summary["held_activity_ids"]:

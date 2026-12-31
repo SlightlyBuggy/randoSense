@@ -124,6 +124,7 @@ class Stretch:
     headings: list[float]
     dts: list[float]
     temps: list[float] = field(default_factory=list)  # °C, settled, where the Edge read one
+    times: list[float] = field(default_factory=list)  # POSIX seconds of each record
 
     @property
     def speed(self) -> float:
@@ -214,7 +215,7 @@ def stretches(records: Sequence[dict[str, Any]]) -> tuple[list[Stretch], int]:
                 ds=records[j]["d"] - records[i]["d"],
                 stroke_ids=frozenset(r["stroke"] for r in span if r["stroke"] is not None),
                 speeds=[r["v"] for r in span], rho=[rho(r) for r in span],
-                temps=[r["temp"] for r in span if r["temp"] is not None],
+                temps=[r["temp"] for r in span if r["temp"] is not None], times=[r["t"] for r in span],
                 headings=[h if math.isfinite(h) else 0.0 for h in headings[i + 1:j + 1]], dts=[1.0] * len(span)))
             i = j
         else:

@@ -48,7 +48,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from pipeline import bronze, calibration, contrib, derived, dips, heatmap, model_page, publish, roughness_model
+from pipeline import bronze, calibration, contrib, derived, dips, energy, heatmap, model_page, publish, roughness_model
 from pipeline.ingest import find_network
 from pipeline.r2 import Bucket, R2Error
 
@@ -86,7 +86,7 @@ def ride_count(runs: int, built: dict[str, Any]) -> str:
 
 def fingerprint(runs: Sequence[Path], network_version: str, privacy_path: Path,
                 elevation: str | None = None, weather: dict[str, Any] | None = None) -> dict[str, Any]:
-    code = [heatmap.__file__, model_page.__file__, roughness_model.__file__, dips.__file__, calibration.__file__]
+    code = [heatmap.__file__, model_page.__file__, roughness_model.__file__, dips.__file__, calibration.__file__, energy.__file__]
     inputs = {
         "runs": {
             run.name: {name: sha256_bytes((run / name).read_bytes())
@@ -145,7 +145,17 @@ def build(
 
     network_path = (derived.pull_network(derived_bucket, output_root, version) if derived_bucket is not None
                     else find_network(output_root / "network"))
-    private = heatmap.build_map(network_path, runs, gold_dir / PRIVATE_MAP)
+    elevation_path = network_path.parent / derived.ELEVATION_FILE
+    # What roughness costs in power: a private view on the owner's map (pipeline.energy).
+    power: dict[str, Any] | None = None
+    if elevation_path.exists():
+        power = energy.build(network_path, elevation_path, runs)
+        gold_dir.mkdir(parents=True, exist_ok=True)
+        (gold_dir / energy.RESULT_NAME).write_text(json.dumps(power, indent=1) + "\n", encoding="utf-8")
+        chosen = energy.primary(power)
+        log("energy: " + (f"{chosen[0]} Crr +{chosen[1]['slope_per_g']} per g of roughness from "
+                          f"{chosen[1]['rides']} power rides" if chosen else "no bike with enough power rides"))
+    private = heatmap.build_map(network_path, runs, gold_dir / PRIVATE_MAP, energy=power)
     privacy = heatmap.load_privacy_rules(privacy_path)
     public_page = output_root / "public" / "index.html"
     public = heatmap.build_map(network_path, runs, public_page, privacy=privacy)
@@ -159,7 +169,7 @@ def build(
             heatmap.build_map(network_path, runs, path, contributor=rider, title=f"Rider {rider}")
             rider_maps.append((path, f"{GOLD}contributors/{path.name}"))
             links.append((f"rider {rider}", f"contributors/{path.name}"))
-        private = heatmap.build_map(network_path, runs, gold_dir / PRIVATE_MAP, links=links)
+        private = heatmap.build_map(network_path, runs, gold_dir / PRIVATE_MAP, links=links, energy=power)
     for rider in riders:
         if rider != contrib.OWNER:
             own_maps[rider] = output_root / "contributor-maps" / str(rider) / "index.html"
@@ -169,7 +179,6 @@ def build(
         f"public page {public['segment_count']} segments ({public['withheld_segment_count']} withheld for privacy)")
     review: dict[str, int] | None = None
     calibrated: dict[str, Any] | None = None
-    elevation_path = network_path.parent / derived.ELEVATION_FILE
     if elevation_path.exists():
         review = dips.build_page(network_path, elevation_path, runs, gold_dir / dips.PAGE_NAME)
         log(f"dips: {review['on_route']} on the owner's routes: {review['fix']} to fix in OSM "
@@ -191,7 +200,9 @@ def build(
     manifest = {**built, "built_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 "private": {k: private[k] for k in ("segment_count", "pass_count", "held_activity_ids",
                                                     "setup_count", "speed_exponent", "temperature_coef", "grade_coef")},
-                "public_segment_count": public["segment_count"], "dips": review, "calibration": calibrated}
+                "public_segment_count": public["segment_count"], "dips": review, "calibration": calibrated,
+                "energy": {bike: {k: fit.get(k) for k in ("fitted", "rides", "stretches", "slope_per_g", "slope_90")}
+                           for bike, fit in power["bikes"].items()} if power else None}
     if derived_bucket is not None:
         derived.push_files(derived_bucket, [(gold_dir / PRIVATE_MAP, GOLD + PRIVATE_MAP),
                                             (public_page, GOLD + "public/index.html"),
@@ -199,7 +210,9 @@ def build(
                                             *rider_maps,
                                             *([(gold_dir / dips.PAGE_NAME, GOLD + dips.PAGE_NAME),
                                                (gold_dir / calibration.PAGE_NAME, GOLD + calibration.PAGE_NAME)]
-                                              if review else [])],
+                                              if review else []),
+                                            *([(gold_dir / energy.RESULT_NAME, GOLD + energy.RESULT_NAME)]
+                                              if power is not None else [])],
                            log)
     if contributor_maps:
         push_contributor_maps(contrib_bucket, own_maps, log)
