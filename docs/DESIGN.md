@@ -189,6 +189,7 @@ ln RMS_i = r_s + k_b + α · ln v_i + γ · (T_i − 20 °C) + e_i
 - **Identifiability:** reference setup has `k = 0`; reference speed 15 mph; reference temperature 20 °C
 - **Normalized roughness** = `exp(r_s) · 15^α` (g RMS the reference setup would read at 15 mph and 20 °C)
 - Now (`pipeline/roughness_model.py`): `k_b = d·ln(pressure / 60 psi) + u_setup`, with `d` fitted within segments and setups and `u_setup` from segments shared with the most-ridden setup. The first Cruz Q45 ride read 0.69 of the Dumont on the same roads: 0.86 from its 35 psi rear by `d` and 0.79 from the rest of its hardware.
+- The effort (grade) coefficient is fitted per setup too, once a setup has 50 roads of its own ridden both ways; until then it uses the shared value.
 - Later: `k_b = β0 + β1·ln(pressure) + β2·ln(tire width) + u_bike` to predict unseen setups
 - Robustness: mixed model with `r_s` as random effects (partial pooling for sparsely ridden segments), Huber loss for spikes, check residuals vs speed (spline if α not constant)
 - Output per segment: normalized roughness, standard error, pass count

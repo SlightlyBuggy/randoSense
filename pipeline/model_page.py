@@ -414,6 +414,7 @@ def summarize(passes: Sequence[dict[str, Any]], setups: dict[Path, dict[str, Any
                                  if spread["grade"] else None),
             "pressure_coef": rounded(fit.pressure_coef, 5),
             "setups": 1 + len(fit.setup_factors),
+            "grade_setups": len(fit.grade_coefs),
         },
         "reference": {"speed_m_s": REFERENCE_SPEED_M_S, "speed_mph": round(REFERENCE_SPEED_M_S * MPH_PER_M_S, 1),
                       "temperature_c": REFERENCE_TEMPERATURE_C, "pressure_psi": REFERENCE_PRESSURE_PSI},
@@ -671,6 +672,9 @@ def render_page(data: dict[str, Any]) -> str:
         grade_value = f"{pct(0.01 * k)} vibration amplitude"
         grade_note = (f"Leaving out any one ride, {pct(0.01 * min(k_range))} to {pct(0.01 * max(k_range))}. "
                       if k_range else "") + "Effort, not the road: corrected on the map."
+        if fit.get("grade_setups", 0) > 1:
+            grade_note += (f" Fitted for each setup with {data['grade_rule']['segments']} roads of its own"
+                           " ridden both ways (the drivetrain matters); this is the shared value.")
     speed_note = (f"Exponent b = {b:.2f}; leaving out any one ride, {min(b_range):.2f} to {max(b_range):.2f}."
                   if b_range else f"Exponent b = {b:.2f}.")
     known = [p for p in data["pressures"] if p["psi"] is not None]
@@ -682,6 +686,7 @@ def render_page(data: dict[str, Any]) -> str:
         pressure_note += f" In the model: corrected on the map to {ref['pressure_psi']:g} psi."
     pressure_term = (f'<span>+ <i>d</i> · ln(<i>pressure</i> / {ref["pressure_psi"]:g} psi)</span> ' if in_model else "")
     setup_term = '<span>+ <i>u</i><sub>setup</sub></span> ' if fit.get("setups", 1) > 1 else ""
+    grade_sub = "<sub>setup</sub>" if fit.get("grade_setups", 0) > 1 else ""
     reference_text = (f"{ref['speed_mph']:g} mph and {ref['temperature_c']:g} °C on the level"
                       + (f", tire at {ref['pressure_psi']:g} psi" if in_model else ""))
     pressure_text = (f" Tire pressure on the sensor's axle is a term too, once rides cover several pressures"
@@ -783,7 +788,7 @@ def render_page(data: dict[str, Any]) -> str:
     <h2>The model</h2>
     <div class="equation"><span>ln(<i>RMS</i>) =</span> <span>ln(<i>roughness</i><sub>segment</sub>)</span>
       <span>+ ln(<i>motion ratio</i>)</span> <span>+ <i>b</i> · ln(<i>speed</i> / {ref['speed_mph']:g} mph)</span>
-      <span>+ <i>c</i> · (<i>temperature</i> − {ref['temperature_c']:g} °C)</span> <span>+ <i>k</i> · <i>grade</i></span>
+      <span>+ <i>c</i> · (<i>temperature</i> − {ref['temperature_c']:g} °C)</span> <span>+ <i>k</i>{grade_sub} · <i>grade</i></span>
       {pressure_term}{setup_term}<span>+ <i>noise</i></span></div>
     <p class="muted">Vibration multiplies rather than adds: going faster or riding in the cold scales the reading by a
       percentage, whatever the road. In logarithms those factors become terms that add, so one linear fit finds

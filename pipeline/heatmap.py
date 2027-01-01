@@ -1048,7 +1048,12 @@ def render_page(
         if fit.grade_coef is not None:
             reference += " on the level"
             percent = (math.exp(0.01 * fit.grade_coef) - 1) * 100
-            fit_text += f" Climbing effort {percent:+.1f}% per 1% of grade."
+            fit_text += f" Climbing effort {percent:+.1f}% per 1% of grade"
+            own = [k for setup, k in fit.grade_coefs.items() if setup != fit.reference_setup]
+            if own:
+                fit_text += " (setups fitted on their own: " + ", ".join(
+                    f"{(math.exp(0.01 * k) - 1) * 100:+.1f}%" for k in sorted(own)) + ")"
+            fit_text += "."
         if fit.pressure_coef is not None:
             reference += f", tire at {REFERENCE_PRESSURE_PSI:.0f} psi"
             percent = (math.exp(fit.pressure_coef * math.log(1.1)) - 1) * 100
@@ -1241,6 +1246,7 @@ def build_map(
         "speed_fit": fit.method,
         "temperature_coef": fit.temperature_coef,
         "grade_coef": fit.grade_coef,
+        "grade_coefs": {key: round(value, 4) for key, value in fit.grade_coefs.items()},
         "impact_count": len(impacts),
         "riders": riders,
         "pressure_coef": fit.pressure_coef,

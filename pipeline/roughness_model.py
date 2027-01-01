@@ -6,7 +6,7 @@ For each pass p (one ride crossing one segment in one direction):
                        + ln(motion ratio)                        known: where the sensor is mounted
                        + b · ln(speed / reference speed)         fitted
                        + c · (temperature − reference temp)      fitted, once rides allow it
-                       + k · grade                               fitted, from roads ridden both ways
+                       + k[setup] · grade                        fitted, from roads ridden both ways
                        + d · ln(pressure / reference pressure)   fitted, once rides allow it
                        + u[setup]                                fitted, 0 for the reference setup
                        + noise
@@ -24,8 +24,10 @@ higher on the same road (more chain tension through the drivetrain), so without 
 reads rougher than the road it is on. ``grade`` is the segment's rise over run in the direction
 ridden, from the elevation profiles. It is constant on a segment, so passes compared within one
 segment cannot show it; ``fit_grade`` fits k from roads ridden both ways instead, after b and c.
-The effect is likely to depend on the bike (its drivetrain), so it is one coefficient for now and
-should be checked again once rides come from another bike.
+The effect depends on the bike (its drivetrain, which wheel it drives), so each setup with
+MIN_GRADE_SEGMENTS of its own roads ridden both ways gets its own k (``grade_coefs``); the others
+use the shared k, fitted over every setup's roads. A road's two directions are compared only
+within one setup, so a setup's factor can never pass for grade.
 
 Tires: ``pressure`` is the tire pressure on the sensor's axle, from the ride's setup. Like
 temperature it enters the fit only once rides allow (``pressure_usable``: enough rides at each of
@@ -105,6 +107,7 @@ class ConditionFit:
     group_count: int
     temperature_coef: float | None = None  # change in ln RMS per °C
     grade_coef: float | None = None  # change in ln RMS per unit grade (rise / run), as ridden
+    grade_coefs: dict[str | None, float] = field(default_factory=dict)  # k per setup with enough roads
     pressure_coef: float | None = None  # change in ln RMS per ln psi
     reference_setup: str | None = None
     setup_factors: dict[str | None, float] = field(default_factory=dict)  # ln factor per other setup
@@ -186,9 +189,15 @@ def condition_offset(p: dict[str, Any], fit: ConditionFit) -> float:
     offset += fit.setup_factors.get(p.get("setup_key"), 0.0)
     if fit.temperature_coef is not None and p.get("temperature_c") is not None:
         offset += fit.temperature_coef * (p["temperature_c"] - REFERENCE_TEMPERATURE_C)
-    if fit.grade_coef is not None and p.get("grade") is not None:
-        offset += fit.grade_coef * clamped_grade(p["grade"])
+    k = grade_coef_for(p.get("setup_key"), fit)
+    if k is not None and p.get("grade") is not None:
+        offset += k * clamped_grade(p["grade"])
     return offset
+
+
+def grade_coef_for(setup: str | None, fit: ConditionFit) -> float | None:
+    """The setup's own k when it has one, else the shared k."""
+    return fit.grade_coefs.get(setup, fit.grade_coef)
 
 
 def clamped_grade(grade: float) -> float:
@@ -269,7 +278,7 @@ def fit_setup_factors(passes: Sequence[dict[str, Any]], fit: ConditionFit) -> di
     reference setup's value there. The same segment and direction means the same grade, so k is
     not needed. Setups with fewer than MIN_SETUP_SEGMENTS such segments get none."""
     reference = fit.reference_setup
-    base = replace(fit, setup_factors={}, grade_coef=None)
+    base = replace(fit, setup_factors={}, grade_coef=None, grade_coefs={})
     by_segment: dict[str, list[dict[str, Any]]] = defaultdict(list)
     others: dict[str | None, list[dict[str, Any]]] = defaultdict(list)
     for p in passes:
@@ -294,40 +303,48 @@ def fit_conditions(passes: Sequence[dict[str, Any]]) -> ConditionFit:
     fit = fit_speed_temperature(passes)
     fit = replace(fit, reference_setup=reference_setup(passes))
     fit = replace(fit, setup_factors=fit_setup_factors(passes, fit))
-    return replace(fit, grade_coef=fit_grade(passes, fit))
+    shared, per_setup = fit_grade(passes, fit)
+    return replace(fit, grade_coef=shared, grade_coefs=per_setup)
 
 
-def fit_grade(passes: Sequence[dict[str, Any]], fit: ConditionFit) -> float | None:
-    """k, from segments ridden both ways: the difference between the two directions' values
-    (each the weighted mean of its passes with b and c taken out) against the difference in their
-    grades, one line through the origin over all such segments, each weighted by its passes
-    (1 / (1/n_forward + 1/n_reverse)). A road's two sides can differ for their own reasons (a
-    root on one side), but over many roads those differences average out while the grade's does
-    not. None with fewer than MIN_GRADE_SEGMENTS such segments."""
-    base = replace(fit, grade_coef=None)
-    sides: dict[tuple[int, int, str], list[dict[str, Any]]] = defaultdict(list)
+def fit_grade(passes: Sequence[dict[str, Any]], fit: ConditionFit) -> tuple[float | None, dict[str | None, float]]:
+    """k, from segments one setup has ridden both ways: the difference between the two
+    directions' values (each the weighted mean of that setup's passes with b, c and d taken out)
+    against the difference in their grades, one line through the origin, each road weighted by
+    its passes (1 / (1/n_forward + 1/n_reverse)). A road's two sides can differ for their own
+    reasons (a root on one side), but over many roads those differences average out while the
+    grade's does not. Returns the shared k over every setup's roads (None with fewer than
+    MIN_GRADE_SEGMENTS) and each setup's own k, for the setups with that many roads themselves."""
+    base = replace(fit, grade_coef=None, grade_coefs={})
+    sides: dict[tuple[str | None, int, int, str], list[dict[str, Any]]] = defaultdict(list)
     for p in passes:
         if p.get("grade") is not None and p.get("direction") in ("f", "r"):
-            sides[(p["stroke_id"], p["segment_index"], p["direction"])].append(p)
-    xx = xy = 0.0
-    count = 0
-    for (stroke, index, direction), forward in sides.items():
-        reverse = sides.get((stroke, index, "r"))
+            sides[(p.get("setup_key"), p["stroke_id"], p["segment_index"], p["direction"])].append(p)
+
+    def side(group: Sequence[dict[str, Any]]) -> float:
+        return weighted_mean([pass_roughness_log(p, base) for p in group], [p.get("weight", 1.0) for p in group])
+
+    sums: dict[str | None, list[float]] = defaultdict(lambda: [0.0, 0.0, 0])  # xx, xy, roads
+    for (setup, stroke, index, direction), forward in sides.items():
+        reverse = sides.get((setup, stroke, index, "r"))
         if direction != "f" or not reverse:
             continue
-
-        def side(group: Sequence[dict[str, Any]]) -> float:
-            return weighted_mean([pass_roughness_log(p, base) for p in group], [p.get("weight", 1.0) for p in group])
-
         x = clamped_grade(reverse[0]["grade"]) - clamped_grade(forward[0]["grade"])
         y = side(reverse) - side(forward)
         w = 1.0 / (1.0 / len(forward) + 1.0 / len(reverse))
-        xx += w * x * x
-        xy += w * x * y
-        count += 1
-    if count < MIN_GRADE_SEGMENTS or xx <= 1e-12:
-        return None
-    return xy / xx
+        totals = sums[setup]
+        totals[0] += w * x * x
+        totals[1] += w * x * y
+        totals[2] += 1
+
+    def slope(xx: float, xy: float, count: float) -> float | None:
+        return xy / xx if count >= MIN_GRADE_SEGMENTS and xx > 1e-12 else None
+
+    shared = slope(*(sum(t[i] for t in sums.values()) for i in range(3)))
+    per_setup = {setup: k for setup, t in sums.items() if (k := slope(*t)) is not None}
+    if len(sums) <= 1:
+        per_setup = {}  # one setup: its k is the shared one
+    return shared, per_setup
 
 
 def fit_speed_temperature(passes: Sequence[dict[str, Any]]) -> ConditionFit:

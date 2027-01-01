@@ -1,4 +1,4 @@
-"""The roughness model's tire terms: the pressure coefficient and the per-setup factor."""
+"""The roughness model's per-setup terms: the pressure coefficient, the setup factor and the grade term."""
 
 from __future__ import annotations
 
@@ -60,6 +60,56 @@ class PressureTermTests(unittest.TestCase):
         at_50 = next(p for p in passes if p["pressure_psi"] == 50.0 and p["segment_index"] == 3)
         at_60 = next(p for p in passes if p["pressure_psi"] == 60.0 and p["segment_index"] == 3)
         self.assertAlmostEqual(rm.pass_roughness_log(at_50, fit), rm.pass_roughness_log(at_60, fit), places=6)
+
+
+def two_way_rides(setup: str, factor: float, k: float, roads: int, activity: str) -> list[dict]:
+    """Rides over roads ridden both ways, climbing one way, reading roughness · speed^B ·
+    exp(k · grade) · factor, at two speeds per direction."""
+    out = []
+    for i in range(roads):
+        grade = 0.005 * (1 + i % 8)
+        for direction, g in (("f", grade), ("r", -grade)):
+            for n, speed in enumerate((4.0, 5.0) if g > 0 else (7.0, 8.0)):
+                value = (600 + 40 * (i % 7)) * speed ** B * math.exp(k * g) * factor
+                out.append({"activity_id": f"{activity}{n}", "segment_id": f"20:{i}:{direction}", "stroke_id": 20,
+                            "segment_index": i, "direction": direction, "grade": g,
+                            "start_timestamp": f"2026-12-1{n}T15:00:00Z", "log_speed": math.log(speed),
+                            "log_value": math.log(value), "temperature_c": None, "pressure_psi": None,
+                            "setup_key": setup})
+    return out
+
+
+class GradeTermTests(unittest.TestCase):
+    def test_each_setup_with_enough_roads_gets_its_own_grade_term(self) -> None:
+        passes = two_way_rides("dumont", 1.0, 3.8, 64, "d") + two_way_rides("cruz", 0.7, 2.5, 60, "q")
+        fit = rm.fit_conditions(passes)
+        self.assertAlmostEqual(fit.grade_coefs["dumont"], 3.8, places=6)
+        self.assertAlmostEqual(fit.grade_coefs["cruz"], 2.5, places=6)
+        self.assertTrue(2.5 < fit.grade_coef < 3.8)  # the shared one lies between
+        self.assertAlmostEqual(math.exp(fit.setup_factors["cruz"]), 0.7, places=6)
+        # Corrected, each setup's climbing side reads like its descending side.
+        for setup in ("dumont", "cruz"):
+            up, down = (next(p for p in passes if p["setup_key"] == setup and p["segment_index"] == 3
+                             and p["direction"] == d) for d in ("f", "r"))
+            self.assertAlmostEqual(rm.pass_roughness_log(up, fit), rm.pass_roughness_log(down, fit), places=6)
+
+    def test_a_setup_with_few_roads_uses_the_shared_grade_term(self) -> None:
+        passes = two_way_rides("dumont", 1.0, 3.8, 64, "d") + two_way_rides("cruz", 0.7, 2.5, 30, "q")
+        fit = rm.fit_conditions(passes)
+        self.assertNotIn("cruz", fit.grade_coefs)
+        self.assertIsNotNone(fit.grade_coef)
+        self.assertEqual(rm.grade_coef_for("cruz", fit), fit.grade_coef)
+
+    def test_one_setup_has_only_the_shared_term(self) -> None:
+        fit = rm.fit_conditions(two_way_rides("dumont", 1.0, 3.8, 64, "d"))
+        self.assertAlmostEqual(fit.grade_coef, 3.8, places=6)
+        self.assertEqual(fit.grade_coefs, {})
+
+    def test_roads_are_never_paired_across_setups(self) -> None:
+        # Each setup rides each road one way only: nothing shows the grade within a setup.
+        passes = [p for p in two_way_rides("dumont", 1.0, 3.8, 64, "d") if p["direction"] == "f"]
+        passes += [p for p in two_way_rides("cruz", 0.7, 2.5, 64, "q") if p["direction"] == "r"]
+        self.assertIsNone(rm.fit_conditions(passes).grade_coef)
 
 
 class SetupFactorTests(unittest.TestCase):
