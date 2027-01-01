@@ -3,12 +3,15 @@
 temperature, and what tire pressure data has been collected so far. A gold output, published
 next to the map as ``model.html``.
 
-    python -m pipeline.model_page <run-dirs...> --network-version <version> --output model.html
+    python -m pipeline.model_page <run-dirs...> --network-version <version> --network <network.sqlite> --output model.html
 
 It reads the same passes the map is fitted from (``pipeline.heatmap.ride_passes``) and shows:
 
-- the data gathered: riders (a count) and rides that contributed, miles ridden with sensor readings (from each ride's
-  ``silver_records.csv``), and miles of road on the map (each segment once, both directions);
+- the data gathered: riders, bikes and setups (counts) and rides that contributed, miles ridden with sensor readings
+  (from each ride's ``silver_records.csv``), and miles of road on the map (each segment once, both directions);
+- findings in two groups: those shared by every setup (speed, temperature, tire pressure) and those
+  fitted per setup (``setup_findings``: the climbing effort term and how the setup reads against the
+  most-ridden one). The owner's setups are named by bike; other riders' are not;
 - the fitted coefficients, b (speed) and c (temperature), each with the range it moves over when
   any one ride is left out of the fit, which says more about how settled it is than a standard
   error would: passes from one ride share that day's conditions, so they are not independent;
@@ -35,7 +38,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from pipeline.heatmap import DEFAULT_BAND, ride_contributor, ride_passes, run_activity_id
+from pipeline import contrib
+from pipeline.heatmap import DEFAULT_BAND, OWNER_CONTRIBUTOR, ride_contributor, ride_passes, run_activity_id
 from pipeline.roughness_model import (
     MAX_GRADE,
     MIN_GRADE_SEGMENTS,
@@ -50,6 +54,7 @@ from pipeline.roughness_model import (
     ConditionFit,
     _least_squares,
     fit_conditions,
+    grade_coef_for,
     has_settled_temperature,
     known_offset,
     fit_group,
@@ -88,10 +93,12 @@ def rounded(value: float | None, digits: int = 4) -> float | None:
     return None if value is None else round(value, digits) + 0.0  # + 0.0 turns -0.0 into 0.0
 
 
-def leave_one_out(passes: Sequence[dict[str, Any]]) -> dict[str, list[float]]:
+def leave_one_out(passes: Sequence[dict[str, Any]]) -> dict[str, Any]:
     """b, c and k fitted with each ride left out in turn (c and k only where they could still be
-    fitted)."""
+    fitted), and per setup its own k and its factor."""
     speed, temperature, grade = [], [], []
+    setup_grade: dict[str | None, list[float]] = defaultdict(list)
+    setup_factor: dict[str | None, list[float]] = defaultdict(list)
     for activity in sorted({p["activity_id"] for p in passes}):
         fit = fit_conditions([p for p in passes if p["activity_id"] != activity])
         if fit.method == "none":
@@ -101,7 +108,12 @@ def leave_one_out(passes: Sequence[dict[str, Any]]) -> dict[str, list[float]]:
             temperature.append(fit.temperature_coef)
         if fit.grade_coef is not None:
             grade.append(fit.grade_coef)
-    return {"speed": speed, "temperature": temperature, "grade": grade}
+        for setup, k in fit.grade_coefs.items():
+            setup_grade[setup].append(k)
+        for setup, u in fit.setup_factors.items():
+            setup_factor[setup].append(u)
+    return {"speed": speed, "temperature": temperature, "grade": grade,
+            "setup_grade": dict(setup_grade), "setup_factor": dict(setup_factor)}
 
 
 def deviation_rows(passes: Sequence[dict[str, Any]], fit: ConditionFit) -> list[dict[str, Any]]:
@@ -380,9 +392,78 @@ def data_gathered(passes: Sequence[dict[str, Any]], setups: dict[Path, dict[str,
     runs = [run for run in setups if run_activity_id(run) in contributing]
     ridden = sum(sensor_distance_m(run) for run in runs)
     lengths = {(p["stroke_id"], p["segment_index"]): p.get("segment_length_m") or 0.0 for p in passes}
+    bikes = {(pass_contributor(p), setup_bike(p.get("setup_key"))) for p in passes if p.get("setup_key")}
     return {"riders": len({ride_contributor(run, setups[run]) for run in runs}),
+            "bikes": len(bikes), "setups": len({p["setup_key"] for p in passes if p.get("setup_key")}),
             "rides": len(contributing), "ridden_miles": round(ridden / METERS_PER_MILE, 1),
             "mapped_miles": round(sum(lengths.values()) / METERS_PER_MILE, 1)}
+
+
+def pass_contributor(p: dict[str, Any]) -> int:
+    return contrib.contributor_of(p["activity_id"]) if p.get("activity_id") else OWNER_CONTRIBUTOR
+
+
+def setup_bike(setup: str | None) -> str | None:
+    try:
+        return json.loads(setup)["bike"] if setup else None
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def display_bike(name: str) -> str:
+    return name[:1].upper() + name[1:] if name.islower() else name
+
+
+def setup_findings(passes: Sequence[dict[str, Any]], fit: ConditionFit, spread: dict[str, Any]) -> list[dict[str, Any]]:
+    """One entry per setup on the map, the most-ridden first: its name (the bike, for the owner's
+    setups; other riders' are not named), rides and pressures ridden, its climbing term (its own
+    when it has enough roads ridden both ways, else the shared one) and its factor against the
+    reference setup, each with its leave-one-ride-out range."""
+    by_setup: dict[str | None, list[dict[str, Any]]] = defaultdict(list)
+    for p in passes:
+        by_setup[p.get("setup_key")].append(p)
+    order = sorted(by_setup, key=lambda s: (s != fit.reference_setup, -len(by_setup[s]), s or ""))
+    names: dict[str | None, str] = {}
+    others = 0
+    for setup in order:
+        owner = all(pass_contributor(p) == OWNER_CONTRIBUTOR for p in by_setup[setup])
+        bike = setup_bike(setup)
+        if setup is None:
+            names[setup] = "Setup not recorded"
+        elif owner and bike:
+            names[setup] = display_bike(bike)
+        else:
+            others += 1
+            names[setup] = "Another rider's bike" + (f" {others}" if others > 1 else "")
+    counts: dict[str, int] = defaultdict(int)
+    for name in names.values():
+        counts[name] += 1
+    seen: dict[str, int] = defaultdict(int)
+    out = []
+    for setup in order:
+        group = by_setup[setup]
+        name = names[setup]
+        if counts[name] > 1:
+            seen[name] += 1
+            name = f"{name}, setup {seen[name]}"
+        own = setup in fit.grade_coefs
+        k = grade_coef_for(setup, fit)
+        k_range = spread["setup_grade"].get(setup, []) if own else []
+        u_range = spread["setup_factor"].get(setup, [])
+        pressures = sorted({p["pressure_psi"] for p in group if p.get("pressure_psi")})
+        out.append({
+            "name": name,
+            "reference": setup == fit.reference_setup,
+            "rides": len({p["activity_id"] for p in group}),
+            "passes": len(group),
+            "pressures_psi": pressures,
+            "grade_coef": rounded(k, 5),
+            "grade_own": own,
+            "grade_coef_range": [rounded(min(k_range), 5), rounded(max(k_range), 5)] if k_range else None,
+            "factor": rounded(fit.setup_factors.get(setup), 5) if setup != fit.reference_setup else 0.0,
+            "factor_range": [rounded(min(u_range), 5), rounded(max(u_range), 5)] if u_range else None,
+        })
+    return out
 
 
 def summarize(passes: Sequence[dict[str, Any]], setups: dict[Path, dict[str, Any] | None]) -> dict[str, Any]:
@@ -398,6 +479,7 @@ def summarize(passes: Sequence[dict[str, Any]], setups: dict[Path, dict[str, Any
         "public": True,
         "page": "model",
         "data": data_gathered(passes, setups),
+        "setups": setup_findings(passes, fit, spread),
         "rides": len({p["activity_id"] for p in passes}),
         "passes": len(passes),
         "fit": {
@@ -618,6 +700,35 @@ def pressure_finding(data: dict[str, Any]) -> tuple[str, str]:
                                                               else " Clear enough to add to the model next."))
 
 
+def setup_tile(entry: dict[str, Any], data: dict[str, Any]) -> str:
+    """A setup's findings: its climbing term and how it reads against the reference setup."""
+    reference = next((s["name"] for s in data.get("setups", []) if s["reference"]), "the reference setup")
+    pressures = entry["pressures_psi"]
+    ridden = f"{entry['rides']} ride{'s' if entry['rides'] != 1 else ''}" + (
+        f" at {', '.join(f'{p:g}' for p in pressures)} psi" if pressures else "")
+    k = entry["grade_coef"]
+    value = f"{pct(0.01 * k)} per 1% of climb" if k is not None else "Climbing not fitted yet"
+    if k is None:
+        climb = ""
+    elif entry["grade_own"]:
+        r = entry["grade_coef_range"]
+        climb = (f"Climbing fitted on its own; leaving out any one ride, {pct(0.01 * min(r))} to "
+                 f"{pct(0.01 * max(r))}." if r else "Climbing fitted on its own.")
+    else:
+        climb = f"Uses the value over all setups until it has {data['grade_rule']['segments']} roads of its own ridden both ways."
+    if entry["reference"]:
+        reads = "The reference: the map shows roughness as this setup reads it."
+    elif entry["factor"] is None:
+        reads = f"Too few roads shared with the {reference} to compare yet, so used as measured."
+    else:
+        r = entry["factor_range"]
+        reads = (f"Reads {pct(entry['factor'], 0)} against the {reference} on the same roads"
+                 + (f" (leaving out any one ride, {pct(min(r), 0)} to {pct(max(r), 0)})." if r else "."))
+    return (f'<div class="tile"><div class="label">{html.escape(entry["name"])} · {html.escape(ridden)}</div>'
+            f'<div class="value">{html.escape(value)}</div>'
+            f'<div class="note">{html.escape(reads)} {html.escape(climb)}</div></div>')
+
+
 def temperature_chart(data: dict[str, Any]) -> str:
     rides, c = data["temperature_points"], data["fit"]["temperature_coef"]
     if len(rides) < 2:
@@ -664,17 +775,14 @@ def render_page(data: dict[str, Any]) -> str:
         else:
             temp_value = f"{temperature_effect(c)} per 10 °C colder"
             temp_note = spread[:1].upper() + spread[1:]
-    k, k_range = fit.get("grade_coef"), fit.get("grade_coef_range")
+    k = fit.get("grade_coef")
+    segments_needed = data["grade_rule"]["segments"]
     if k is None:
-        grade_value = "Not fitted yet"
-        grade_note = f"Needs at least {data['grade_rule']['segments']} segments ridden both ways."
+        grade_note = f"Climbing is not fitted yet: it needs at least {segments_needed} roads ridden both ways."
     else:
-        grade_value = f"{pct(0.01 * k)} vibration amplitude"
-        grade_note = (f"Leaving out any one ride, {pct(0.01 * min(k_range))} to {pct(0.01 * max(k_range))}. "
-                      if k_range else "") + "Effort, not the road: corrected on the map."
-        if fit.get("grade_setups", 0) > 1:
-            grade_note += (f" Fitted for each setup with {data['grade_rule']['segments']} roads of its own"
-                           " ridden both ways (the drivetrain matters); this is the shared value.")
+        grade_note = (f"Climbing reads higher from effort, not the road, and is corrected on the map. A setup with "
+                      f"{segments_needed} roads of its own ridden both ways gets its own value; the others use the "
+                      f"value over all setups, {pct(0.01 * k)} per 1% of grade.")
     speed_note = (f"Exponent b = {b:.2f}; leaving out any one ride, {min(b_range):.2f} to {max(b_range):.2f}."
                   if b_range else f"Exponent b = {b:.2f}.")
     known = [p for p in data["pressures"] if p["psi"] is not None]
@@ -699,7 +807,13 @@ def render_page(data: dict[str, Any]) -> str:
                          for p in data["speed_bins"])
     ride_rows = "".join(f"<tr><td>{p['temperature_c']:.1f} °C</td><td>{p['ride']}</td><td>{ratio_label(p['vibration'])}</td>"
                         f"<td>{p['passes']}</td></tr>" for p in data["temperature_points"])
+    pressure_status = ("It is a term in the model, shared by every setup: each is corrected to "
+                       f"{ref['pressure_psi']:g} psi on the map, though only setups ridden at several pressures inform it."
+                       if in_model else
+                       "It will become a term in the model once there are enough rides at different pressures over "
+                       "the same roads to tell its effect from the day-to-day spread.")
     gathered = data["data"]
+    setup_tiles = "".join(setup_tile(entry, data) for entry in data.get("setups", []))
     data_json = json.dumps(data, sort_keys=True, separators=(",", ":"))
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -741,7 +855,10 @@ def render_page(data: dict[str, Any]) -> str:
   th, td {{ text-align: left; padding: 2px 16px 2px 0; border-bottom: 1px solid var(--grid); font-size: 0.85rem; }}
   body.embed main {{ padding: 16px; }}
   body.embed .full {{ display: none; }}
-  .tiles.stats {{ grid-template-columns: repeat(4, 1fr); }}
+  .tiles.stats {{ grid-template-columns: repeat(3, 1fr); }}
+  .tiles.three {{ grid-template-columns: repeat(3, 1fr); }}
+  .group-note {{ margin: -4px 0 8px; }}
+  body.embed .group-note {{ display: none; }}
   .stats .tile {{ display: flex; flex-direction: column; }}
   .stats .tile .value {{ order: -1; margin: 0 0 2px; }}
   h2.group {{ font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin: 20px 0 8px; }}
@@ -749,7 +866,7 @@ def render_page(data: dict[str, Any]) -> str:
   body.embed h2.group:first-of-type {{ margin-top: 0; }}
   body.embed .tiles {{ margin-bottom: 0; }}
   @media (max-width: 600px) {{
-    .tiles {{ grid-template-columns: 1fr; gap: 8px; }} .tile {{ padding: 10px 12px; }}
+    .tiles, .tiles.three {{ grid-template-columns: 1fr; gap: 8px; }} .tile {{ padding: 10px 12px; }}
     .tiles.stats {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
     .stats .tile {{ padding: 8px; overflow-wrap: anywhere; }}
     .stats .tile .value {{ font-size: 1.15rem; }}
@@ -767,23 +884,28 @@ def render_page(data: dict[str, Any]) -> str:
   <div class="tiles stats">
     <div class="tile"><div class="label">Riders</div><div class="value">{gathered['riders']:,}</div>
       <div class="note">contributing rides</div></div>
+    <div class="tile"><div class="label">Bikes</div><div class="value">{gathered.get('bikes', 0):,}</div>
+      <div class="note">carrying a sensor</div></div>
+    <div class="tile"><div class="label">Setups</div><div class="value">{gathered.get('setups', 0):,}</div>
+      <div class="note">bike, sensor mount, wheel and tire</div></div>
     <div class="tile"><div class="label">Rides</div><div class="value">{gathered['rides']:,}</div>
       <div class="note">with sensor data</div></div>
     <div class="tile"><div class="label">Miles ridden</div><div class="value">{gathered['ridden_miles']:,.1f}</div>
       <div class="note">with the sensor recording</div></div>
     <div class="tile"><div class="label">Miles of unique surface mapped</div><div class="value">{gathered['mapped_miles']:,.1f}</div></div>
   </div>
-  <h2 class="group">Findings so far</h2>
-  <div class="tiles">
+  <h2 class="group">Findings for every setup</h2>
+  <div class="tiles three">
     <div class="tile"><div class="label">10% faster</div><div class="value">{speed_effect(b)} vibration amplitude</div>
       <div class="note">{html.escape(speed_note)}</div></div>
     <div class="tile"><div class="label">Temperature</div><div class="value">{html.escape(temp_value)}</div>
       <div class="note">{html.escape(temp_note)}</div></div>
-    <div class="tile"><div class="label">1% steeper climb</div><div class="value">{html.escape(grade_value)}</div>
-      <div class="note">{html.escape(grade_note)}</div></div>
     <div class="tile"><div class="label">Tire pressure</div><div class="value">{html.escape(pressure_value_tile)}</div>
       <div class="note">Rides so far: {html.escape(pressure_value)}. {html.escape(pressure_note)}</div></div>
   </div>
+  <h2 class="group">Findings by setup</h2>
+  <p class="muted group-note">{html.escape(grade_note)}</p>
+  <div class="tiles">{setup_tiles}</div>
   <div class="full">
     <h2>The model</h2>
     <div class="equation"><span>ln(<i>RMS</i>) =</span> <span>ln(<i>roughness</i><sub>segment</sub>)</span>
@@ -820,12 +942,13 @@ def render_page(data: dict[str, Any]) -> str:
       same on every pass of a segment, so it shows only between the two directions of a road: over many roads ridden
       both ways, the climbing direction reads higher by an amount that grows with the grade. Grades beyond
       {100 * data['grade_rule']['max_grade']:g}% count as {100 * data['grade_rule']['max_grade']:g}%. The effect
-      probably depends on the bike, so it will be checked again once rides come from another one.</p>
+      depends on the bike (how hard the drivetrain pulls on the part the sensor sits on), so a road's two directions
+      are compared only within one setup, and each setup with {data['grade_rule']['segments']} such roads gets its
+      own value.</p>
 
     <h2>Tire pressure</h2>
-    <p>Pressure is recorded for every ride, from a phone page at the bike. It will become a term in the model once
-      there are enough rides at different pressures over the same roads to tell its effect from the day-to-day
-      spread. Pressure on the tire next to the sensor:</p>
+    <p>Pressure is recorded for every ride, from a phone page at the bike. {pressure_status} Pressure on the tire
+      next to the sensor:</p>
     <table><tr><th>Pressure</th><th>Rides</th><th>Passes</th></tr>{pressure_rows}</table>
   </div>
 </main>
@@ -868,8 +991,9 @@ def main(argv: Iterable[str] | None = None) -> int:
     parser.add_argument("run_directories", type=Path, nargs="+")
     parser.add_argument("--network-version", required=True)
     parser.add_argument("--output", type=Path, default=Path("pipeline/output/public") / PAGE_NAME)
+    parser.add_argument("--network", type=Path, help="network.sqlite, for grades (elevation.sqlite beside it)")
     args = parser.parse_args(argv)
-    data = build_model_page(args.run_directories, args.network_version, args.output)
+    data = build_model_page(args.run_directories, args.network_version, args.output, network_path=args.network)
     print(f"wrote {args.output}: b = {data['fit']['speed_exponent']}, c = {data['fit']['temperature_coef']}")
     return 0
 

@@ -257,6 +257,29 @@ class ModelPageTests(unittest.TestCase):
         self.assertEqual(data["ridden_miles"], round(4000 / model_page.METERS_PER_MILE, 1))
         self.assertEqual(data["mapped_miles"], round(300 / model_page.METERS_PER_MILE, 1))
 
+    def test_findings_by_setup_name_the_owners_bikes_only(self) -> None:
+        passes = synthetic_passes(0.8, 0.0, {"r1": 10.0, "r2": 12.0, "r3": 14.0})
+        key = lambda bike, tire: json.dumps({"bike": bike, "wheels": [{"tire": {"name": tire}}]}, sort_keys=True)
+        for p in passes:
+            p["setup_key"] = key("dumont", "a")
+        second = [dict(p, activity_id=f"q{p['activity_id']}", setup_key=key("Cruz Q45", "b"),
+                       log_value=p["log_value"] + math.log(0.75)) for p in passes]
+        friend = [dict(p, activity_id=f"c2-{p['activity_id']}", setup_key=key("Friend's Bike Name", "c"),
+                       log_value=p["log_value"] + math.log(1.2)) for p in passes]
+        extra = [dict(p, activity_id="r4") for p in passes if p["activity_id"] == "r1"]  # the Dumont rides most
+        data = model_page.summarize(passes + extra + second + friend, {})
+        names = [s["name"] for s in data["setups"]]
+        self.assertEqual(names[:2], ["Dumont", "Cruz Q45"])  # the reference (most passes) first
+        self.assertEqual(names[2], "Another rider's bike")
+        by_name = {s["name"]: s for s in data["setups"]}
+        self.assertTrue(by_name["Dumont"]["reference"])
+        self.assertAlmostEqual(by_name["Cruz Q45"]["factor"], math.log(0.75), delta=0.01)
+        self.assertAlmostEqual(by_name["Another rider's bike"]["factor"], math.log(1.2), delta=0.01)
+        page = model_page.render_page(data)
+        self.assertIn("Findings by setup", page)
+        self.assertIn("Reads −25% against the Dumont", page)
+        self.assertNotIn("Friend", page)
+
     def test_page_is_publishable_and_has_no_ride_identifiers(self) -> None:
         passes = synthetic_passes(0.8, -0.01, {"activity-123": 2.0, "activity-456": 12.0, "activity-789": 20.0})
         page = model_page.render_page(model_page.summarize(passes, {}))
