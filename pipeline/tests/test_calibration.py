@@ -21,9 +21,10 @@ RHO_15C = 101325 * (1 - 2.25577e-5 * 100.0) ** 5.25588 / (287.05 * 288.15)
 
 
 def write_power_ride(root: Path, activity_id: str, speed_at, *, mass: float | None = MASS, power_noise: float = 0.0,
-                     seconds: int = 1800, seed: int = 3, temperature_at=lambda t: 15) -> Path:
+                     seconds: int = 1800, seed: int = 3, temperature_at=lambda t: 15, headwind: float = 0.0) -> Path:
     """Back and forth along the level test trail at ``speed_at(t)`` m/s, with the power the model
-    needs (plus optional noise), one record a second."""
+    needs (plus optional noise), one record a second; ``headwind`` m/s blows against the rider
+    going east and with them going west."""
     rng = random.Random(seed)
     run = root / f"{activity_id}-{'0' * 64}"
     run.mkdir(parents=True)
@@ -39,7 +40,8 @@ def write_power_ride(root: Path, activity_id: str, speed_at, *, mass: float | No
         v = speed_at(t)
         kinetic = 0.5 * mass_or(mass) * (v * v - previous * previous)  # energy-exact speed change over the second
         previous = v
-        power = ((CRR * mass_or(mass) * 9.80665 + 0.5 * RHO_15C * CDA * v * v) * v + kinetic) / calibration.ETA
+        air = v + headwind * direction
+        power = ((CRR * mass_or(mass) * 9.80665 + 0.5 * RHO_15C * CDA * air * abs(air)) * v + kinetic) / calibration.ETA
         power = max(0.0, power * (1 + rng.gauss(0, power_noise)))
         stamp = (start + timedelta(seconds=t)).strftime("%Y-%m-%dT%H:%M:%SZ")
         silver.append({"timestamp": stamp, "latitude_deg": 0.0, "longitude_deg": x / DEG_M, "speed_m_s": v,
@@ -130,6 +132,23 @@ class CalibrationTests(unittest.TestCase):
         self.assertTrue(any(r.startswith("wind not ruled out") for r in ride["reasons"]))
         _, ride = self.check(run, None)  # no report at all
         self.assertTrue(any("no weather report" in r for r in ride["reasons"]))
+
+    def test_a_calm_report_does_not_vouch_for_a_one_way_ride_the_wind_moved(self) -> None:
+        # The station calls it calm, but the ride had a 2 m/s wind along the road: counted as
+        # ridden one way, nothing cancels it, and CdA depends on which wind is assumed.
+        run = write_power_ride(self.root, "205", lambda t: 3.5 if (t // 120) % 2 == 0 else 7.5, headwind=2.0)
+        (run / "segment_passes.csv").write_text("stroke_id,direction\n10,f\n")
+        _, ride = self.check(run, self.calm)
+        self.assertFalse(ride["candidate"])
+        self.assertTrue(any(r.startswith("wind not ruled out (CdA") for r in ride["reasons"]), ride["reasons"])
+        self.assertGreater(max(ride["cda_by_wind"].values()) - min(ride["cda_by_wind"].values()),
+                           calibration.MAX_WIND_CDA_SPREAD)
+
+    def test_a_calm_one_way_ride_in_still_air_is_a_candidate(self) -> None:
+        run = write_power_ride(self.root, "206", lambda t: 3.5 if (t // 120) % 2 == 0 else 7.5, power_noise=0.02)
+        (run / "segment_passes.csv").write_text("stroke_id,direction\n10,f\n")
+        _, ride = self.check(run, {"windSpeed": 2, "windDirection": 90})
+        self.assertTrue(ride["candidate"], ride["reasons"])
 
     def test_rides_without_power_and_contributors_are_skipped(self) -> None:
         run = write_power_ride(self.root, "c2-20261222T150000Z", lambda t: 5.0)

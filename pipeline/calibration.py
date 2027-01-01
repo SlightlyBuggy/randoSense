@@ -28,8 +28,10 @@ steady wind). This module checks each of the owner's power rides for that:
 - the share of usable distance on roads ridden in both directions during the ride.
 
 A ride is a *candidate* when CdA is pinned within ``MAX_CDA_RANGE``, both values are physical,
-and the wind is light (Garmin ``MAX_WIND_M_S`` or less) or cancelled (``MIN_BOTH_WAYS`` of the
-distance both ways). The page (``<output>/gold/calibration.html``) is private: it names rides and
+the wind is light (Garmin ``MAX_WIND_M_S`` or less) or cancelled (``MIN_BOTH_WAYS`` of the
+distance both ways). A ride that is light-wind only by the report must also not depend on which
+wind is assumed: CdA fitted in still air, in the ride's own best wind and in the station's wind
+stays within ``MAX_WIND_CDA_SPREAD``. The page (``<output>/gold/calibration.html``) is private: it names rides and
 dates. Standard library only, so it runs in the cluster's image.
 """
 
@@ -67,6 +69,12 @@ MAX_CDA_RANGE = 0.12  # m², width of the 90 % range
 CDA_LIMITS = (0.15, 1.2)
 CRR_LIMITS = (0.002, 0.03)
 MAX_WIND_M_S = 3.0
+# A ride that counts as calm only by the station's report (not ridden both ways) must also have
+# a CdA that moves by no more than this between still air, the wind that best fits the ride and
+# the station's wind: ridden one way, a 1–2 m/s breeze the station calls calm can move CdA by more
+# than the fit's own uncertainty. (Riding both ways cancels the wind, so those rides skip this;
+# the station's wind, measured higher up and in the open, would move their fit a lot.)
+MAX_WIND_CDA_SPREAD = MAX_CDA_RANGE / 2
 MIN_BOTH_WAYS = 0.5
 MIN_STRETCHES = 15
 MPH_PER_M_S = 2.2369363
@@ -292,6 +300,12 @@ def best_wind(items: Sequence[Stretch], mass: float) -> dict[str, float] | None:
             "improvement": round(1 - best[2] / still[2], 3) if still[2] else 0.0}
 
 
+def wind_cda(items: Sequence[Stretch], mass: float, wind: dict[str, Any]) -> float | None:
+    """CdA fitted in the given wind (speed_m_s, from_deg)."""
+    result = fit(items, mass, (wind["speed_m_s"], math.radians(wind.get("from_deg", 0))))
+    return result[1] if result else None
+
+
 def both_ways_share(items: Sequence[Stretch], run: Path) -> float:
     """Share of usable distance on strokes this ride covered in both directions."""
     directions: dict[int, set[str]] = {}
@@ -380,9 +394,21 @@ def assess(run: Path, network: Network, profiles: Profiles, weather: dict[str, A
         reasons.append("fit not physical")
     garmin = result["garmin_wind"]
     calm = garmin is not None and garmin["speed_m_s"] <= MAX_WIND_M_S
+    winds = {"still air": cda}
+    ride_wind = result["ride_wind"]
+    if ride_wind:
+        winds["the ride's own wind"] = wind_cda(items, used_mass, ride_wind)
+    if garmin and "from_deg" in garmin:
+        winds["the station's wind"] = wind_cda(items, used_mass, garmin)
+    result["cda_by_wind"] = {name: round(value, 3) for name, value in winds.items() if value is not None}
+    spread = max(result["cda_by_wind"].values()) - min(result["cda_by_wind"].values())
     if not calm and result["both_ways"] < MIN_BOTH_WAYS:
         wind_text = f"{garmin['speed_m_s']} m/s at the station" if garmin else "no weather report"
         reasons.append(f"wind not ruled out ({wind_text}; {result['both_ways']:.0%} of the distance both ways)")
+    elif result["both_ways"] < MIN_BOTH_WAYS and spread > MAX_WIND_CDA_SPREAD:
+        low, high = min(result["cda_by_wind"].values()), max(result["cda_by_wind"].values())
+        reasons.append(f"wind not ruled out (CdA {low:.2f}–{high:.2f} m² between "
+                       f"{', '.join(result['cda_by_wind'])}; {result['both_ways']:.0%} of the distance both ways)")
     if mass is None:
         reasons.append("no total mass recorded for the ride (checked at 100 kg)")
     result["reasons"] = reasons
@@ -443,6 +469,9 @@ def render(rides: Sequence[dict[str, Any]]) -> str:
         fitted = (f"Crr {r['crr']:.4f} ({r['crr_90'][0]:.4f}–{r['crr_90'][1]:.4f}), "
                   f"CdA {r['cda']:.2f} m² ({r['cda_90'][0]:.2f}–{r['cda_90'][1]:.2f}); "
                   f"{r['resistance_n_at_12mph']} N at 12 mph" if "crr" in r else "")
+        other_winds = {k: v for k, v in (r.get("cda_by_wind") or {}).items() if k != "still air"}
+        if other_winds:
+            fitted += "; CdA " + ", ".join(f"{v:.2f} in {k}" for k, v in other_winds.items())
         detail = [f"{r['usable_km']} km usable in {r['stretches']} stretches",
                   f"speeds {r['speed_mph_10_90'][0]}–{r['speed_mph_10_90'][1]} mph" if "speed_mph_10_90" in r else "",
                   f"{r['both_ways']:.0%} of it both ways" if "both_ways" in r else "",
